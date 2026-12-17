@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Baka Backer</string>
+    <string name="widget_player_label">Baka Backer</string>
+    <string name="widget_player_desc">Виджет-пилюля с адаптацией цвета под обложку и выбором кнопок</string>
+</resources>
