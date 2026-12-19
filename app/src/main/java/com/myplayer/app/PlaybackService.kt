@@ -333,7 +333,7 @@ private fun createHybridMediaSourceFactory(
 
 /**
  * Потокобезопасный арбитр общего 64-bit DSP-процессора между двумя деками плеера.
- * Активная дека прогоняет PCM через EqualizerManager.dspProcessor, а фоновая (пока греет буфер
+ * Активная дека прогоняет PCM через DspEngineConnector.processor, а фоновая (пока греет буфер
  * в тишине) пропускает PCM напрямую без блокировок и конфликтов состояния.
  */
 @OptIn(UnstableApi::class)
@@ -820,7 +820,7 @@ private class SeamlessDualDeckPlayer private constructor(
         private const val CROSSFADE_STEPS = 3
 
         fun create(context: Context, audioAttributes: AudioAttributes): SeamlessDualDeckPlayer {
-            val dspArbitrator = DualDeckDspArbitrator(EqualizerManager.dspProcessor)
+            val dspArbitrator = DualDeckDspArbitrator(DspEngineConnector.processor)
             var frameCallback: ((Int) -> Unit)? = null
 
             fun buildDeck(deckId: Int): ExoPlayer {

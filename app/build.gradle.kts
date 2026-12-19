@@ -13,8 +13,8 @@ android {
         applicationId = "com.myplayer.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 28
-        versionName = "2.8"
+        versionCode = 29
+        versionName = "2.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -40,6 +40,9 @@ android {
 }
 
 dependencies {
+    // Общий код Android и Desktop: движки, модели, DSP, темы, UI
+    implementation(project(":shared"))
+
     // Аудиодвижок Media3 (ExoPlayer + HLS для стриминга + фоновый сервис и уведомления)
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
@@ -57,7 +60,9 @@ dependencies {
     // Сохранение выбранной темы и настроек плеера
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
-    implementation(platform(libs.androidx.compose.bom))
+    // enforcedPlatform: версии Compose на Android остаются ровно такими, как в BOM,
+    // даже если общий KMP-модуль (:shared) запросит другие
+    implementation(enforcedPlatform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)

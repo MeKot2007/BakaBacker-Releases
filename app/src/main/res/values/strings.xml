@@ -1,5 +1,14 @@
 <resources>
     <string name="app_name">Baka Backer</string>
     <string name="widget_player_label">Baka Backer</string>
-    <string name="widget_player_desc">Виджет-пилюля с адаптацией цвета под обложку и выбором кнопок</string>
+    <string name="widget_player_desc">Компактный виджет 4×1 с кнопками управления и адаптацией цвета под обложку</string>
+    <string name="widget_player_wide_label">Baka Backer — Фоновая обложка</string>
+    <string name="widget_player_wide_desc">Виджет 4×2: обложка на фоне, прогресс трека и полный набор кнопок</string>
+    <string name="widget_player_square_label">Baka Backer — Квадрат Тето</string>
+    <string name="widget_player_square_desc">Виджет 2×2: обложка во всю площадь, значок Тето и кнопки управления</string>
+    <string name="widget_player_cd_shuffle">Перемешать</string>
+    <string name="widget_player_cd_prev">Предыдущий трек</string>
+    <string name="widget_player_cd_play">Воспроизвести или пауза</string>
+    <string name="widget_player_cd_next">Следующий трек</string>
+    <string name="widget_player_cd_repeat">Режим повтора</string>
 </resources>

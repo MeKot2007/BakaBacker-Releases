@@ -35,7 +35,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material.icons.rounded.Usb
@@ -62,112 +61,17 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.lang.ref.WeakReference
 import java.util.Locale
-
-enum class HiFiDriverMode(
-    val title: String,
-    val shortBadge: String,
-    val description: String
-) {
-    AUTO_HIRES_DSP(
-        title = "Hi-Res 32-bit Float + 64-bit DSP",
-        shortBadge = "HI-RES FLOAT32",
-        description = "Прямой 32-bit IEEE Float тракт (до 384 кГц) в обход 16-битного лимита + студийный 64-bit DSP"
-    ),
-    BIT_PERFECT_DAC(
-        title = "Bit-Perfect Direct (Обход микшера)",
-        shortBadge = "BIT-PERFECT DAC",
-        description = "Прямая побитовая передача PCM напрямую во внешний USB-ЦАП в обход системного микшера, ресемплера и DSP"
-    ),
-    LOW_LATENCY_DIRECT(
-        title = "Direct Fast-Path (Low-Jitter)",
-        shortBadge = "DIRECT FAST",
-        description = "Низкоуровневый скоростной аудиотракт с уменьшенным буфером и прямым аппаратным роутингом на ЦАП"
-    ),
-    HARDWARE_OFFLOAD(
-        title = "Hardware Audio Offload",
-        shortBadge = "HW OFFLOAD",
-        description = "Аппаратный вывод напрямую через выделенный аудиопроцессор устройства с минимальной нагрузкой на CPU"
-    )
-}
-
-enum class DacConnectionKind(val label: String, val priority: Int) {
-    USB_DAC("Внешний USB-ЦАП", 4),
-    WIRED_HIFI("Проводной Hi-Fi / Линейный", 3),
-    DIGITAL_HDMI("Цифровой HDMI / SPDIF", 2),
-    BLUETOOTH_HIRES("Bluetooth Аудио", 1),
-    INTERNAL_SPEAKER("Встроенный ЦАП", 0)
-}
-
-data class ConnectedAudioDevice(
-    val id: Int,
-    val name: String,
-    val kind: DacConnectionKind,
-    val maxSampleRateHz: Int,
-    val supportsFloat32: Boolean,
-    val supportsHighBitDepth: Boolean,
-    val supportsBitPerfectMixer: Boolean
-) {
-    val capabilitySummary: String
-        get() {
-            val srText = when {
-                maxSampleRateHz >= 1000 && maxSampleRateHz % 1000 == 0 -> "до ${maxSampleRateHz / 1000} kHz"
-                maxSampleRateHz > 0 -> String.format(Locale.US, "до %.1f kHz", maxSampleRateHz / 1000.0)
-                else -> "Native SR"
-            }
-            val depthText = when {
-                supportsFloat32 -> "32-bit Float"
-                supportsHighBitDepth -> "24/32-bit PCM"
-                else -> "16/24-bit PCM"
-            }
-            val bpText = if (supportsBitPerfectMixer) " • Bit-Perfect USB" else ""
-            return "$depthText • $srText$bpText"
-        }
-}
-
-data class HiFiEngineState(
-    val driverMode: HiFiDriverMode = HiFiDriverMode.AUTO_HIRES_DSP,
-    val pinnedDeviceId: Int? = null,
-    val outputDevices: List<ConnectedAudioDevice> = emptyList(),
-    val activeDevice: ConnectedAudioDevice? = null,
-    val activeStreamSampleRateHz: Int = 0,
-    val activeStreamEncoding: String = "16-bit Linear PCM",
-    val activeBufferMs: Int = 0,
-    val hardwareBitPerfectEngaged: Boolean = false,
-    val hardwareOffloadEngaged: Boolean = false
-) {
-    val hasExternalUsbDac: Boolean
-        get() = outputDevices.any { it.kind == DacConnectionKind.USB_DAC }
-
-    val hasHiFiHardware: Boolean
-        get() = outputDevices.any {
-            it.kind == DacConnectionKind.USB_DAC || it.kind == DacConnectionKind.WIRED_HIFI
-        }
-
-    fun buildBadgeSuffix(): String {
-        return when {
-            hardwareBitPerfectEngaged -> "BIT-PERFECT"
-            driverMode == HiFiDriverMode.BIT_PERFECT_DAC -> "DIRECT DAC"
-            activeDevice?.kind == DacConnectionKind.USB_DAC -> "USB-ЦАП"
-            driverMode == HiFiDriverMode.HARDWARE_OFFLOAD && hardwareOffloadEngaged -> "HW OFFLOAD"
-            driverMode == HiFiDriverMode.LOW_LATENCY_DIRECT -> "DIRECT"
-            else -> "64-BIT DSP"
-        }
-    }
-}
 
 object HiFiAudioEngine {
     private const val PREFS_NAME = "baka_backer_hifi_prefs"
     private const val KEY_DRIVER_MODE = "hifi_driver_mode"
     private const val KEY_PINNED_DEVICE_ID = "hifi_pinned_device_id"
 
-    private val _state = MutableStateFlow(HiFiEngineState())
-    val state: StateFlow<HiFiEngineState> = _state.asStateFlow()
+    val state: StateFlow<HiFiEngineState> = HiFiEngineStateStore.state
 
     @Volatile
     private var initialized = false
@@ -193,7 +97,7 @@ object HiFiAudioEngine {
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         audioManagerRef = am
 
-        _state.update {
+        HiFiEngineStateStore.update {
             it.copy(
                 driverMode = savedMode,
                 pinnedDeviceId = savedPin
@@ -227,7 +131,7 @@ object HiFiAudioEngine {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_DRIVER_MODE, mode.name)
             .apply()
-        _state.update { it.copy(driverMode = mode) }
+        HiFiEngineStateStore.update { it.copy(driverMode = mode) }
         syncDspBypass(mode)
         refreshDevicesInternal()
         applyPlatformBitPerfectRouting()
@@ -239,13 +143,13 @@ object HiFiAudioEngine {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putInt(KEY_PINNED_DEVICE_ID, deviceId ?: -1)
             .apply()
-        _state.update { it.copy(pinnedDeviceId = deviceId) }
+        HiFiEngineStateStore.update { it.copy(pinnedDeviceId = deviceId) }
         refreshDevicesInternal()
         rebindActiveTrackDevice()
     }
 
     private fun syncDspBypass(mode: HiFiDriverMode) {
-        EqualizerManager.dspProcessor.forceBitPerfectBypass = (mode == HiFiDriverMode.BIT_PERFECT_DAC)
+        DspEngineConnector.processor.forceBitPerfectBypass = (mode == HiFiDriverMode.BIT_PERFECT_DAC)
     }
 
     private fun refreshDevicesInternal() {
@@ -290,12 +194,12 @@ object HiFiAudioEngine {
             .distinctBy { "${it.kind}_${it.name}" }
             .sortedByDescending { it.kind.priority * 1_000_000 + it.maxSampleRateHz }
 
-        val cur = _state.value
+        val cur = HiFiEngineStateStore.state.value
         val resolvedActive = cur.pinnedDeviceId?.let { pinId ->
             sorted.firstOrNull { it.id == pinId }
         } ?: sorted.firstOrNull()
 
-        _state.update {
+        HiFiEngineStateStore.update {
             it.copy(
                 outputDevices = sorted,
                 activeDevice = resolvedActive
@@ -345,7 +249,7 @@ object HiFiAudioEngine {
         val rawDevices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
             .getOrNull()
             .orEmpty()
-        val st = _state.value
+        val st = HiFiEngineStateStore.state.value
         st.pinnedDeviceId?.let { pin ->
             rawDevices.firstOrNull { it.id == pin }?.let { return it }
         }
@@ -354,7 +258,7 @@ object HiFiAudioEngine {
 
     private fun applyPlatformBitPerfectRouting() {
         if (Build.VERSION.SDK_INT < 34) {
-            _state.update { it.copy(hardwareBitPerfectEngaged = false) }
+            HiFiEngineStateStore.update { it.copy(hardwareBitPerfectEngaged = false) }
             return
         }
         val am = audioManagerRef ?: return
@@ -363,7 +267,7 @@ object HiFiAudioEngine {
             .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
 
-        val st = _state.value
+        val st = HiFiEngineStateStore.state.value
         val targetDevice = resolveTargetPlatformDevice(am)
         if (st.driverMode == HiFiDriverMode.BIT_PERFECT_DAC && targetDevice != null) {
             val engaged = runCatching {
@@ -376,12 +280,12 @@ object HiFiAudioEngine {
                     false
                 }
             }.getOrDefault(false)
-            _state.update { it.copy(hardwareBitPerfectEngaged = engaged) }
+            HiFiEngineStateStore.update { it.copy(hardwareBitPerfectEngaged = engaged) }
         } else {
             if (targetDevice != null) {
                 runCatching { am.clearPreferredMixerAttributes(platAttrs, targetDevice) }
             }
-            _state.update { it.copy(hardwareBitPerfectEngaged = false) }
+            HiFiEngineStateStore.update { it.copy(hardwareBitPerfectEngaged = false) }
         }
     }
 
@@ -439,7 +343,7 @@ object HiFiAudioEngine {
                 ((audioTrackConfig.bufferSize.toLong() * 1000L) / (audioTrackConfig.sampleRate.toLong() * frameSize)).toInt()
             } else 0
 
-            _state.update {
+            HiFiEngineStateStore.update {
                 it.copy(
                     activeStreamSampleRateHz = audioTrackConfig.sampleRate,
                     activeStreamEncoding = encLabel,
@@ -449,89 +353,6 @@ object HiFiAudioEngine {
             }
 
             return track
-        }
-    }
-}
-
-@Composable
-fun HiFiCompactStatusCard(
-    onOpenDriverDialog: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val hifiState by HiFiAudioEngine.state.collectAsState()
-    val activeDev = hifiState.activeDevice
-    val isUsb = activeDev?.kind == DacConnectionKind.USB_DAC
-    val accent = MaterialTheme.colorScheme.primary
-
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isUsb || hifiState.driverMode == HiFiDriverMode.BIT_PERFECT_DAC) {
-                accent.copy(alpha = 0.65f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-            }
-        ),
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onOpenDriverDialog)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = when (activeDev?.kind) {
-                    DacConnectionKind.USB_DAC -> Icons.Rounded.Usb
-                    DacConnectionKind.WIRED_HIFI -> Icons.Rounded.Headphones
-                    else -> Icons.Rounded.Memory
-                },
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = activeDev?.name ?: "Hi-Fi Direct Драйвер",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val srPart = if (hifiState.activeStreamSampleRateHz > 0) {
-                    val sr = hifiState.activeStreamSampleRateHz
-                    val srTxt = if (sr % 1000 == 0) "${sr / 1000} kHz" else String.format(Locale.US, "%.1f kHz", sr / 1000.0)
-                    "${hifiState.activeStreamEncoding} • $srTxt"
-                } else {
-                    hifiState.driverMode.title
-                }
-                Text(
-                    text = srPart,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(accent.copy(alpha = 0.16f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = hifiState.buildBadgeSuffix(),
-                    color = accent,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
         }
     }
 }

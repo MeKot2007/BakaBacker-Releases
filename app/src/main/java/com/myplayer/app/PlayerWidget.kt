@@ -1,5 +1,6 @@
 package com.myplayer.app
 
+import com.myplayer.app.shared.R as SharedR
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -10,11 +11,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ImageDecoder
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.net.Uri
 import android.os.Build
 import android.view.View
@@ -33,6 +36,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import java.util.Locale
 
 internal const val ACTION_WIDGET_PLAY_PAUSE = "com.myplayer.app.action.WIDGET_PLAY_PAUSE"
 internal const val ACTION_WIDGET_NEXT = "com.myplayer.app.action.WIDGET_NEXT"
@@ -40,10 +44,11 @@ internal const val ACTION_WIDGET_PREV = "com.myplayer.app.action.WIDGET_PREV"
 internal const val ACTION_WIDGET_SHUFFLE = "com.myplayer.app.action.WIDGET_SHUFFLE"
 internal const val ACTION_WIDGET_REPEAT = "com.myplayer.app.action.WIDGET_REPEAT"
 
-class PlayerWidgetProvider : AppWidgetProvider() {
+// open: широкая и квадратная раскладки — подклассы этого провайдера (см. ниже)
+open class PlayerWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         super.onUpdate(context, appWidgetManager, appWidgetIds)
-        PlayerWidgetUpdater.refreshWidgets(context, appWidgetIds)
+        PlayerWidgetUpdater.refreshWidgets(context, appWidgetIds, javaClass)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -53,7 +58,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         newOptions: android.os.Bundle
     ) {
         super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
-        PlayerWidgetUpdater.refreshWidgets(context, intArrayOf(appWidgetId))
+        PlayerWidgetUpdater.refreshWidgets(context, intArrayOf(appWidgetId), javaClass)
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
@@ -73,380 +78,17 @@ class PlayerWidgetProvider : AppWidgetProvider() {
     }
 }
 
-internal data class WidgetConfig(
-    val autoColor: Boolean = true,
-    val showArtist: Boolean = false,
-    val showPrev: Boolean = true,
-    val showPlayPause: Boolean = true,
-    val showNext: Boolean = true,
-    val showShuffle: Boolean = false,
-    val showRepeat: Boolean = false
-)
+/**
+ * Виджет 4×2 «Фоновая обложка» — наследует обработку апдейтов и кнопок у компактного виджета,
+ * отличается только раскладкой (PlayerWidgetUpdater.WidgetStyle.WIDE, layout widget_player_wide).
+ */
+class PlayerWidgetWideProvider : PlayerWidgetProvider()
 
-internal object WidgetConfigStore {
-    private const val PREFS_NAME = "baka_backer_widget_prefs"
-
-    fun load(context: Context, appWidgetId: Int): WidgetConfig {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val prefix = keyPrefix(appWidgetId)
-        return WidgetConfig(
-            autoColor = prefs.getBoolean("${prefix}auto_color", true),
-            showArtist = prefs.getBoolean("${prefix}show_artist", false),
-            showPrev = prefs.getBoolean("${prefix}show_prev", true),
-            showPlayPause = prefs.getBoolean("${prefix}show_play_pause", true),
-            showNext = prefs.getBoolean("${prefix}show_next", true),
-            showShuffle = prefs.getBoolean("${prefix}show_shuffle", false),
-            showRepeat = prefs.getBoolean("${prefix}show_repeat", false)
-        )
-    }
-
-    fun save(context: Context, appWidgetId: Int, config: WidgetConfig) {
-        val prefix = keyPrefix(appWidgetId)
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean("${prefix}auto_color", config.autoColor)
-            .putBoolean("${prefix}show_artist", config.showArtist)
-            .putBoolean("${prefix}show_prev", config.showPrev)
-            .putBoolean("${prefix}show_play_pause", config.showPlayPause)
-            .putBoolean("${prefix}show_next", config.showNext)
-            .putBoolean("${prefix}show_shuffle", config.showShuffle)
-            .putBoolean("${prefix}show_repeat", config.showRepeat)
-            .apply()
-    }
-
-    fun delete(context: Context, appWidgetId: Int) {
-        val prefix = keyPrefix(appWidgetId)
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .remove("${prefix}auto_color")
-            .remove("${prefix}show_artist")
-            .remove("${prefix}show_prev")
-            .remove("${prefix}show_play_pause")
-            .remove("${prefix}show_next")
-            .remove("${prefix}show_shuffle")
-            .remove("${prefix}show_repeat")
-            .apply()
-    }
-
-    private fun keyPrefix(appWidgetId: Int): String = "cfg_${appWidgetId}_"
-}
-
-internal data class WidgetPalette(
-    val cardBg: Int,
-    val fgPrimary: Int,
-    val fgSecondary: Int,
-    val fgInactive: Int,
-    val coverPlaceholderBg: Int
-)
-
-internal object WidgetColorExtractor {
-
-    private class ColorBucket(
-        var count: Int = 0,
-        var rSum: Long = 0L,
-        var gSum: Long = 0L,
-        var bSum: Long = 0L
-    )
-
-    private data class ColorCluster(
-        val argb: Int,
-        val r: Int,
-        val g: Int,
-        val b: Int,
-        val count: Int
-    )
-
-    fun paletteFromTheme(theme: AppTheme, contrastBlack: Boolean, vividTheme: Boolean = false): WidgetPalette {
-        val scheme = appThemeColorScheme(theme, amoledBlack = contrastBlack, vividTheme = vividTheme)
-        val cardBg = if (contrastBlack) 0xFF000000.toInt() else scheme.surface.toArgb()
-        val fgPrimary = ensureReadableForeground(cardBg, scheme.primary.toArgb())
-        return WidgetPalette(
-            cardBg = cardBg,
-            fgPrimary = fgPrimary,
-            fgSecondary = withAlpha(fgPrimary, 0xBF),
-            fgInactive = withAlpha(fgPrimary, 0x6E),
-            coverPlaceholderBg = scheme.surfaceVariant.toArgb()
-        )
-    }
-
-    /**
-     * Извлекает палитру виджета из 2 преобладающих цветов обложки (фон #1 и акцент/кнопки #2)
-     * на чистом Kotlin (без android.graphics.Color, чтобы тестировалось на JVM).
-     */
-    fun paletteFromArgbSamples(pixels: IntArray): WidgetPalette? {
-        if (pixels.isEmpty()) return null
-
-        val bucketMap = HashMap<Int, ColorBucket>()
-        var visibleCount = 0
-
-        for (px in pixels) {
-            val a = (px ushr 24) and 0xFF
-            if (a < 128) continue
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            visibleCount++
-
-            val qR = r ushr 4
-            val qG = g ushr 4
-            val qB = b ushr 4
-            val key = (qR shl 8) or (qG shl 4) or qB
-
-            val bucket = bucketMap.getOrPut(key) { ColorBucket() }
-            bucket.count++
-            bucket.rSum += r
-            bucket.gSum += g
-            bucket.bSum += b
-        }
-
-        if (visibleCount == 0 || bucketMap.isEmpty()) return null
-
-        val sortedBuckets = bucketMap.values
-            .map { b ->
-                val avgR = (b.rSum / b.count).toInt().coerceIn(0, 255)
-                val avgG = (b.gSum / b.count).toInt().coerceIn(0, 255)
-                val avgB = (b.bSum / b.count).toInt().coerceIn(0, 255)
-                ColorCluster(
-                    argb = argb(0xFF, avgR, avgG, avgB),
-                    r = avgR,
-                    g = avgG,
-                    b = avgB,
-                    count = b.count
-                )
-            }
-            .sortedByDescending { it.count }
-
-        val mergedAcc = mutableListOf<ColorBucket>()
-        for (item in sortedBuckets) {
-            var target: ColorBucket? = null
-            for (m in mergedAcc) {
-                val mr = (m.rSum / m.count).toInt()
-                val mg = (m.gSum / m.count).toInt()
-                val mb = (m.bSum / m.count).toInt()
-                if (rgbDistance(item.r, item.g, item.b, mr, mg, mb) <= 44f) {
-                    target = m
-                    break
-                }
-            }
-            if (target != null) {
-                target.count += item.count
-                target.rSum += item.r.toLong() * item.count
-                target.gSum += item.g.toLong() * item.count
-                target.bSum += item.b.toLong() * item.count
-            } else {
-                mergedAcc += ColorBucket(
-                    count = item.count,
-                    rSum = item.r.toLong() * item.count,
-                    gSum = item.g.toLong() * item.count,
-                    bSum = item.b.toLong() * item.count
-                )
-            }
-        }
-
-        val clusters = mergedAcc
-            .map { b ->
-                val avgR = (b.rSum / b.count).toInt().coerceIn(0, 255)
-                val avgG = (b.gSum / b.count).toInt().coerceIn(0, 255)
-                val avgB = (b.bSum / b.count).toInt().coerceIn(0, 255)
-                ColorCluster(
-                    argb = argb(0xFF, avgR, avgG, avgB),
-                    r = avgR,
-                    g = avgG,
-                    b = avgB,
-                    count = b.count
-                )
-            }
-            .sortedByDescending { it.count }
-
-        val primaryCluster = clusters.first()
-        val cardBg = primaryCluster.argb
-
-        val secondaryClusters = clusters.drop(1)
-        val distinctCandidates = secondaryClusters.filter {
-            rgbDistance(it.r, it.g, it.b, primaryCluster.r, primaryCluster.g, primaryCluster.b) >= 55f &&
-                    it.count.toFloat() / visibleCount.toFloat() >= 0.012f
-        }.ifEmpty {
-            secondaryClusters.filter {
-                rgbDistance(it.r, it.g, it.b, primaryCluster.r, primaryCluster.g, primaryCluster.b) >= 30f
-            }
-        }
-
-        val rawFg = if (distinctCandidates.isNotEmpty()) {
-            distinctCandidates.maxBy { candidate ->
-                val share = candidate.count.toFloat() / visibleCount.toFloat()
-                val (_, sat, _) = rgbToHsv(candidate.r, candidate.g, candidate.b)
-                val cr = contrastRatio(cardBg, candidate.argb)
-                sqrt(share) * (0.55f + 0.85f * sat) * (0.45f + 0.55f * min(cr / 4.5f, 1.4f))
-            }.argb
-        } else {
-            if (wcagLuminance(cardBg) >= 0.35f) 0xFF111318.toInt() else 0xFFFFFFFF.toInt()
-        }
-
-        val fgPrimary = ensureReadableForeground(cardBg, rawFg)
-        return WidgetPalette(
-            cardBg = cardBg,
-            fgPrimary = fgPrimary,
-            fgSecondary = withAlpha(fgPrimary, 0xBF),
-            fgInactive = withAlpha(fgPrimary, 0x6E),
-            coverPlaceholderBg = lerpArgb(cardBg, fgPrimary, 0.14f)
-        )
-    }
-
-    fun extractFromBitmap(bitmap: Bitmap): WidgetPalette? {
-        val sampleSize = 32
-        val scaled = Bitmap.createScaledBitmap(bitmap, sampleSize, sampleSize, true)
-        val pixels = IntArray(sampleSize * sampleSize)
-        scaled.getPixels(pixels, 0, sampleSize, 0, 0, sampleSize, sampleSize)
-        if (scaled != bitmap) scaled.recycle()
-        return paletteFromArgbSamples(pixels)
-    }
-
-    internal fun contrastRatio(colorA: Int, colorB: Int): Float {
-        val l1 = wcagLuminance(colorA)
-        val l2 = wcagLuminance(colorB)
-        val bright = max(l1, l2)
-        val dark = min(l1, l2)
-        return (bright + 0.05f) / (dark + 0.05f)
-    }
-
-    internal fun ensureReadableForeground(bg: Int, fg: Int): Int {
-        if (contrastRatio(bg, fg) >= 4.5f) return fg
-
-        val (h, s, v) = rgbToHsv((fg ushr 16) and 0xFF, (fg ushr 8) and 0xFF, fg and 0xFF)
-        val preferDarker = wcagLuminance(bg) >= 0.35f
-
-        fun tryDarker(): Int? {
-            var curV = v
-            while (curV >= 0.04f) {
-                val cand = hsvToRgb(h, s, curV)
-                if (contrastRatio(bg, cand) >= 4.5f) return cand
-                curV -= 0.03f
-            }
-            return null
-        }
-
-        fun tryLighter(): Int? {
-            var curV = v
-            while (curV <= 1.0f) {
-                val cand = hsvToRgb(h, s, min(curV, 1.0f))
-                if (contrastRatio(bg, cand) >= 4.5f) return cand
-                curV += 0.03f
-            }
-            var curS = s
-            while (curS >= 0.08f) {
-                val cand = hsvToRgb(h, curS, 1.0f)
-                if (contrastRatio(bg, cand) >= 4.5f) return cand
-                curS -= 0.04f
-            }
-            return null
-        }
-
-        val adjusted = if (preferDarker) {
-            tryDarker() ?: tryLighter()
-        } else {
-            tryLighter() ?: tryDarker()
-        }
-        if (adjusted != null) return adjusted
-
-        val darkFallback = 0xFF111318.toInt()
-        val lightFallback = 0xFFFFFFFF.toInt()
-        return if (contrastRatio(bg, darkFallback) >= contrastRatio(bg, lightFallback)) {
-            darkFallback
-        } else {
-            lightFallback
-        }
-    }
-
-    private fun wcagLuminance(color: Int): Float {
-        fun linearize(channel: Int): Float {
-            val c = channel / 255f
-            return if (c <= 0.03928f) c / 12.92f else ((c + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
-        }
-        val r = linearize((color ushr 16) and 0xFF)
-        val g = linearize((color ushr 8) and 0xFF)
-        val b = linearize(color and 0xFF)
-        return 0.2126f * r + 0.7152f * g + 0.0722f * b
-    }
-
-    private fun rgbDistance(r1: Int, g1: Int, b1: Int, r2: Int, g2: Int, b2: Int): Float {
-        val dr = (r1 - r2).toFloat()
-        val dg = (g1 - g2).toFloat()
-        val db = (b1 - b2).toFloat()
-        return sqrt(dr * dr + dg * dg + db * db)
-    }
-
-    private fun rgbToHsv(r: Int, g: Int, b: Int): Triple<Float, Float, Float> {
-        val rf = r / 255f
-        val gf = g / 255f
-        val bf = b / 255f
-        val maxC = max(rf, max(gf, bf))
-        val minC = min(rf, min(gf, bf))
-        val delta = maxC - minC
-
-        val h = when {
-            delta <= 0.0001f -> 0f
-            maxC == rf -> 60f * (((gf - bf) / delta) % 6f)
-            maxC == gf -> 60f * (((bf - rf) / delta) + 2f)
-            else -> 60f * (((rf - gf) / delta) + 4f)
-        }.let { if (it < 0f) it + 360f else it }
-
-        val s = if (maxC <= 0.0001f) 0f else delta / maxC
-        return Triple(h, s, maxC)
-    }
-
-    private fun hsvToRgb(h: Float, s: Float, v: Float): Int {
-        val hue = ((h % 360f) + 360f) % 360f
-        val sat = s.coerceIn(0f, 1f)
-        val value = v.coerceIn(0f, 1f)
-        val c = value * sat
-        val x = c * (1f - abs((hue / 60f) % 2f - 1f))
-        val m = value - c
-        val (rf, gf, bf) = when {
-            hue < 60f -> Triple(c, x, 0f)
-            hue < 120f -> Triple(x, c, 0f)
-            hue < 180f -> Triple(0f, c, x)
-            hue < 240f -> Triple(0f, x, c)
-            hue < 300f -> Triple(x, 0f, c)
-            else -> Triple(c, 0f, x)
-        }
-        val r = ((rf + m) * 255f).roundToInt().coerceIn(0, 255)
-        val g = ((gf + m) * 255f).roundToInt().coerceIn(0, 255)
-        val b = ((bf + m) * 255f).roundToInt().coerceIn(0, 255)
-        return argb(0xFF, r, g, b)
-    }
-
-    private fun argb(a: Int, r: Int, g: Int, b: Int): Int =
-        ((a and 0xFF) shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
-
-    private fun withAlpha(color: Int, alphaByte: Int): Int =
-        ((alphaByte and 0xFF) shl 24) or (color and 0x00FFFFFF)
-
-    private fun lerpArgb(a: Int, b: Int, t: Float): Int {
-        val f = t.coerceIn(0f, 1f)
-        val ar = (a ushr 16) and 0xFF
-        val ag = (a ushr 8) and 0xFF
-        val ab = a and 0xFF
-        val br = (b ushr 16) and 0xFF
-        val bg = (b ushr 8) and 0xFF
-        val bb = b and 0xFF
-        return argb(
-            0xFF,
-            (ar + (br - ar) * f).roundToInt().coerceIn(0, 255),
-            (ag + (bg - ag) * f).roundToInt().coerceIn(0, 255),
-            (ab + (bb - ab) * f).roundToInt().coerceIn(0, 255)
-        )
-    }
-}
-
-internal data class WidgetPreviewState(
-    val title: String,
-    val artist: String,
-    val artUri: String,
-    val isPlaying: Boolean,
-    val shuffleEnabled: Boolean,
-    val repeatMode: Int,
-    val theme: AppTheme,
-    val contrastBlack: Boolean,
-    val vividTheme: Boolean = false
-)
+/**
+ * Виджет 2×2 «Квадрат Тето» — то же самое для квадратной раскладки
+ * (PlayerWidgetUpdater.WidgetStyle.SQUARE, layout widget_player_square).
+ */
+class PlayerWidgetSquareProvider : PlayerWidgetProvider()
 
 internal object PlayerWidgetUpdater {
     private const val WIDGET_PREFS = "baka_backer_widget_prefs"
@@ -459,6 +101,8 @@ internal object PlayerWidgetUpdater {
     private const val KEY_THEME = "w_theme"
     private const val KEY_CONTRAST = "w_contrast"
     private const val KEY_VIVID = "w_vivid"
+    private const val KEY_POSITION = "w_position"
+    private const val KEY_DURATION = "w_duration"
     private const val PLAYER_SYNC_DEBOUNCE_MS = 350L
 
     private data class PlayerSnapshot(
@@ -467,7 +111,9 @@ internal object PlayerWidgetUpdater {
         val artUri: String,
         val isPlaying: Boolean,
         val shuffleEnabled: Boolean,
-        val repeatMode: Int
+        val repeatMode: Int,
+        val positionMs: Long = 0L,
+        val durationMs: Long = 0L
     )
 
     private data class CachedCoverData(
@@ -503,6 +149,9 @@ internal object PlayerWidgetUpdater {
         val artist = meta?.artist?.toString()?.takeIf { it.isNotBlank() }
             ?: if (player.mediaItemCount == 0) "Нажмите, чтобы открыть" else "Неизвестный исполнитель"
         val artUri = meta?.artworkUri?.toString().orEmpty()
+        // Позиция/длительность нужны виджетам 4×2 и 2×2 для полосы прогресса; TIME_UNSET -> 0
+        val durationMs = player.duration.coerceAtLeast(0L)
+        val positionMs = player.currentPosition.coerceIn(0L, if (durationMs > 0L) durationMs else Long.MAX_VALUE)
 
         val snapshot = PlayerSnapshot(
             title = title,
@@ -510,7 +159,9 @@ internal object PlayerWidgetUpdater {
             artUri = artUri,
             isPlaying = player.isPlaying,
             shuffleEnabled = player.shuffleModeEnabled,
-            repeatMode = player.repeatMode
+            repeatMode = player.repeatMode,
+            positionMs = positionMs,
+            durationMs = durationMs
         )
         latestPlayerSnapshot = snapshot
 
@@ -529,6 +180,8 @@ internal object PlayerWidgetUpdater {
                         .putBoolean(KEY_IS_PLAYING, current.isPlaying)
                         .putBoolean(KEY_SHUFFLE, current.shuffleEnabled)
                         .putInt(KEY_REPEAT, current.repeatMode)
+                        .putLong(KEY_POSITION, current.positionMs)
+                        .putLong(KEY_DURATION, current.durationMs)
                         .apply()
 
                     lastAppliedSnapshot = current
@@ -574,6 +227,8 @@ internal object PlayerWidgetUpdater {
         val theme = AppTheme.entries.firstOrNull { it.name == prefs.getString(KEY_THEME, null) } ?: AppTheme.DARK
         val contrastBlack = prefs.getBoolean(KEY_CONTRAST, false)
         val vividTheme = prefs.getBoolean(KEY_VIVID, false)
+        val positionMs = live?.positionMs ?: prefs.getLong(KEY_POSITION, 0L)
+        val durationMs = live?.durationMs ?: prefs.getLong(KEY_DURATION, 0L)
         return WidgetPreviewState(
             title = title,
             artist = artist,
@@ -583,7 +238,9 @@ internal object PlayerWidgetUpdater {
             repeatMode = repeatMode,
             theme = theme,
             contrastBlack = contrastBlack,
-            vividTheme = vividTheme
+            vividTheme = vividTheme,
+            positionMs = positionMs,
+            durationMs = durationMs
         )
     }
 
@@ -601,13 +258,17 @@ internal object PlayerWidgetUpdater {
         }
     }
 
-    fun refreshWidgets(context: Context, appWidgetIds: IntArray) {
+    fun refreshWidgets(
+        context: Context,
+        appWidgetIds: IntArray,
+        providerClass: Class<out AppWidgetProvider> = PlayerWidgetProvider::class.java
+    ) {
         if (appWidgetIds.isEmpty()) return
         val appContext = context.applicationContext
         val idsCopy = appWidgetIds.copyOf()
         workerScope.launch {
             runCatching {
-                updateWidgetsBlocking(appContext, idsCopy)
+                updateWidgetsBlocking(appContext, idsCopy, providerClass)
             }
         }
     }
@@ -615,19 +276,40 @@ internal object PlayerWidgetUpdater {
     /**
      * Выполняется исключительно на Dispatchers.IO.
      * Не вызывает AppWidgetManager на Main Thread и пропускает работу, если виджетов на рабочем столе нет.
+     * При explicitIds == null обновляет все три провайдера (4×1, 4×2, 2×2).
      */
-    private fun updateWidgetsBlocking(appContext: Context, explicitIds: IntArray?) {
+    private fun updateWidgetsBlocking(
+        appContext: Context,
+        explicitIds: IntArray?,
+        explicitProviderClass: Class<out AppWidgetProvider>? = null
+    ) {
         val manager = AppWidgetManager.getInstance(appContext)
-        val ids = explicitIds ?: manager.getAppWidgetIds(
-            ComponentName(appContext, PlayerWidgetProvider::class.java)
-        )
-        if (ids.isEmpty()) return
+        val targets = ArrayList<Pair<Int, WidgetStyle>>()
+        if (explicitIds != null) {
+            val style = styleForProvider(explicitProviderClass ?: PlayerWidgetProvider::class.java)
+            for (widgetId in explicitIds) {
+                targets.add(widgetId to style)
+            }
+        } else {
+            val providers = listOf(
+                Pair(PlayerWidgetProvider::class.java, WidgetStyle.PILL),
+                Pair(PlayerWidgetWideProvider::class.java, WidgetStyle.WIDE),
+                Pair(PlayerWidgetSquareProvider::class.java, WidgetStyle.SQUARE)
+            )
+            for ((provider, style) in providers) {
+                for (widgetId in manager.getAppWidgetIds(ComponentName(appContext, provider))) {
+                    targets.add(widgetId to style)
+                }
+            }
+        }
+        if (targets.isEmpty()) return
 
         val state = loadPreviewState(appContext)
         val coverData = loadCoverDataCached(appContext, state.artUri)
         val themePalette = WidgetColorExtractor.paletteFromTheme(state.theme, state.contrastBlack, state.vividTheme)
+        val rawCover = coverData.rawBitmap
 
-        for (widgetId in ids) {
+        for ((widgetId, style) in targets) {
             val config = WidgetConfigStore.load(appContext, widgetId)
             val palette = if (config.autoColor && coverData.autoPalette != null) {
                 coverData.autoPalette
@@ -635,21 +317,27 @@ internal object PlayerWidgetUpdater {
                 themePalette
             }
             val options = manager.getAppWidgetOptions(widgetId)
-            val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
-            val layoutId = if (minHeightDp >= 105) {
-                R.layout.widget_player_pill_tall
-            } else {
-                R.layout.widget_player_pill
+            val views = when (style) {
+                WidgetStyle.PILL -> {
+                    val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
+                    val layoutId = if (minHeightDp >= 105) {
+                        R.layout.widget_player_pill_tall
+                    } else {
+                        R.layout.widget_player_pill
+                    }
+                    buildRemoteViews(
+                        context = appContext,
+                        layoutId = layoutId,
+                        state = state,
+                        config = config,
+                        // радиус 18f при 192px = 6dp у обложки 64dp (по макету w4_1)
+                        coverBitmap = rawCover?.let { createRoundedCenterSquare(it, 192, 18f) },
+                        palette = palette
+                    )
+                }
+                WidgetStyle.WIDE -> buildWideViews(appContext, state, rawCover, palette)
+                WidgetStyle.SQUARE -> buildSquareViews(appContext, state, rawCover, palette)
             }
-
-            val views = buildRemoteViews(
-                context = appContext,
-                layoutId = layoutId,
-                state = state,
-                config = config,
-                coverBitmap = coverData.roundedCover,
-                palette = palette
-            )
             manager.updateAppWidget(widgetId, views)
         }
     }
@@ -685,11 +373,11 @@ internal object PlayerWidgetUpdater {
 
         views.setImageViewResource(
             R.id.widget_btn_play_pause,
-            if (state.isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
+            if (state.isPlaying) SharedR.drawable.ic_widget_pause else SharedR.drawable.ic_widget_play
         )
         views.setImageViewResource(
             R.id.widget_btn_repeat,
-            if (state.repeatMode == Player.REPEAT_MODE_ONE) R.drawable.ic_widget_repeat_one else R.drawable.ic_widget_repeat
+            if (state.repeatMode == Player.REPEAT_MODE_ONE) SharedR.drawable.ic_widget_repeat_one else SharedR.drawable.ic_widget_repeat
         )
 
         views.setInt(R.id.widget_btn_prev, "setColorFilter", palette.fgPrimary)
@@ -743,6 +431,285 @@ internal object PlayerWidgetUpdater {
         )
 
         return views
+    }
+
+    /** Раскладки трёх виджетов: компактная пилюля 4×1, «Фоновая обложка» 4×2, «Квадрат Тето» 2×2. */
+    private enum class WidgetStyle { PILL, WIDE, SQUARE }
+
+    private fun styleForProvider(providerClass: Class<out AppWidgetProvider>): WidgetStyle = when (providerClass) {
+        PlayerWidgetWideProvider::class.java -> WidgetStyle.WIDE
+        PlayerWidgetSquareProvider::class.java -> WidgetStyle.SQUARE
+        else -> WidgetStyle.PILL
+    }
+
+    /**
+     * Виджет 4×2 «Фоновая обложка»: обложка на фоне с шторкой, шапка с бейджем-эквалайзером,
+     * прогресс с таймингами и полный ряд кнопок. Кнопки фиксированы, конфиг 4×1 не применяется.
+     */
+    private fun buildWideViews(
+        context: Context,
+        state: WidgetPreviewState,
+        rawCover: Bitmap?,
+        palette: WidgetPalette
+    ): RemoteViews {
+        val views = RemoteViews(context.packageName, R.layout.widget_player_wide)
+        val accent = palette.fgPrimary
+        // Цвет иконки на акцентной кнопке (в макете — белый на teto-crimson)
+        val onAccent = WidgetColorExtractor.ensureReadableForeground(accent, 0xFFFFFFFF.toInt())
+
+        views.setInt(R.id.widget_wide_bg_image, "setColorFilter", palette.cardBg)
+        views.setInt(R.id.widget_wide_border, "setColorFilter", palette.fgInactive)
+        views.setInt(R.id.widget_wide_cover_bg, "setColorFilter", palette.coverPlaceholderBg)
+        views.setInt(R.id.widget_wide_cover_border, "setColorFilter", palette.fgInactive)
+        views.setInt(R.id.widget_wide_cover_placeholder, "setColorFilter", palette.fgPrimary)
+
+        // Фон: обложка 45 % + вертикальная шторка 70/85/95 % цвета подложки
+        if (rawCover != null) {
+            views.setImageViewBitmap(
+                R.id.widget_wide_cover_backdrop,
+                createScrimmedCoverBitmap(
+                    raw = rawCover,
+                    bgColor = palette.cardBg,
+                    outWidth = 480,
+                    outHeight = 244,
+                    coverAlpha = 115,
+                    scrimTop = 0xB3,
+                    scrimMid = 0xD9,
+                    scrimBottom = 0xF2,
+                    alignTop = false
+                )
+            )
+            views.setViewVisibility(R.id.widget_wide_cover_backdrop, View.VISIBLE)
+        } else {
+            views.setViewVisibility(R.id.widget_wide_cover_backdrop, View.GONE)
+        }
+
+        // Малая обложка 56dp, радиус 12dp -> 41f при 192px
+        if (rawCover != null) {
+            views.setImageViewBitmap(R.id.widget_wide_cover_image, createRoundedCenterSquare(rawCover, 192, 41f))
+            views.setViewVisibility(R.id.widget_wide_cover_image, View.VISIBLE)
+            views.setViewVisibility(R.id.widget_wide_cover_placeholder, View.GONE)
+        } else {
+            views.setViewVisibility(R.id.widget_wide_cover_image, View.GONE)
+            views.setViewVisibility(R.id.widget_wide_cover_placeholder, View.VISIBLE)
+        }
+
+        views.setTextViewText(R.id.widget_wide_title, state.title)
+        views.setTextColor(R.id.widget_wide_title, accent)
+        views.setTextViewText(R.id.widget_wide_artist, state.artist)
+        views.setTextColor(R.id.widget_wide_artist, palette.fgSecondary)
+
+        // Бейдж эквалайзера: фон 20 %, рамка 40 %, полоски — акцент
+        views.setInt(R.id.widget_wide_eq_bg, "setColorFilter", WidgetColorExtractor.withAlpha(accent, 0x33))
+        views.setInt(R.id.widget_wide_eq_border, "setColorFilter", WidgetColorExtractor.withAlpha(accent, 0x66))
+        views.setInt(R.id.widget_wide_eq_bar1, "setColorFilter", accent)
+        views.setInt(R.id.widget_wide_eq_bar2, "setColorFilter", accent)
+        views.setInt(R.id.widget_wide_eq_bar3, "setColorFilter", accent)
+
+        // Прогресс и тайминги (уровень clip-дровер 0..10000)
+        if (state.durationMs > 0L) {
+            views.setViewVisibility(R.id.widget_wide_progress_group, View.VISIBLE)
+            views.setInt(R.id.widget_wide_progress_track, "setColorFilter", palette.coverPlaceholderBg)
+            views.setInt(R.id.widget_wide_progress_fill, "setColorFilter", accent)
+            val level = ((state.positionMs.toDouble() / state.durationMs.toDouble()) * 10000.0)
+                .roundToInt()
+                .coerceIn(0, 10000)
+            views.setInt(R.id.widget_wide_progress_fill, "setImageLevel", level)
+            views.setTextViewText(R.id.widget_wide_time_elapsed, formatTrackTime(state.positionMs))
+            views.setTextViewText(R.id.widget_wide_time_total, formatTrackTime(state.durationMs))
+        } else {
+            views.setViewVisibility(R.id.widget_wide_progress_group, View.GONE)
+        }
+
+        views.setImageViewResource(
+            R.id.widget_wide_btn_play_pause,
+            if (state.isPlaying) SharedR.drawable.ic_widget_pause else SharedR.drawable.ic_widget_play
+        )
+        views.setImageViewResource(
+            R.id.widget_wide_btn_repeat,
+            if (state.repeatMode == Player.REPEAT_MODE_ONE) SharedR.drawable.ic_widget_repeat_one else SharedR.drawable.ic_widget_repeat
+        )
+        views.setInt(R.id.widget_wide_btn_shuffle, "setColorFilter", if (state.shuffleEnabled) accent else palette.fgInactive)
+        views.setInt(R.id.widget_wide_btn_prev, "setColorFilter", accent)
+        views.setInt(R.id.widget_wide_btn_next, "setColorFilter", accent)
+        views.setInt(R.id.widget_wide_btn_repeat, "setColorFilter", accent)
+        views.setInt(R.id.widget_wide_play_bg, "setColorFilter", accent)
+        views.setInt(R.id.widget_wide_btn_play_pause, "setColorFilter", onAccent)
+
+        val openAppPi = createOpenAppPendingIntent(context)
+        views.setOnClickPendingIntent(R.id.widget_wide_root, openAppPi)
+        views.setOnClickPendingIntent(R.id.widget_wide_cover_container, openAppPi)
+        views.setOnClickPendingIntent(R.id.widget_wide_track_info, openAppPi)
+        views.setOnClickPendingIntent(
+            R.id.widget_wide_btn_shuffle,
+            createActionPendingIntent(context, ACTION_WIDGET_SHUFFLE, 111)
+        )
+        views.setOnClickPendingIntent(
+            R.id.widget_wide_btn_prev,
+            createActionPendingIntent(context, ACTION_WIDGET_PREV, 112)
+        )
+        views.setOnClickPendingIntent(
+            R.id.widget_wide_btn_play_pause,
+            createActionPendingIntent(context, ACTION_WIDGET_PLAY_PAUSE, 113)
+        )
+        views.setOnClickPendingIntent(
+            R.id.widget_wide_btn_next,
+            createActionPendingIntent(context, ACTION_WIDGET_NEXT, 114)
+        )
+        // Слот «избранного»: тогла лайка, доступного из сервиса по интенту, нет (лайки живут в
+        // PlayerViewModel), поэтому здесь кнопка повтора с соответствующей подписью доступности.
+        views.setOnClickPendingIntent(
+            R.id.widget_wide_btn_repeat,
+            createActionPendingIntent(context, ACTION_WIDGET_REPEAT, 115)
+        )
+
+        return views
+    }
+
+    /**
+     * Виджет 2×2 «Квадрат Тето»: обложка во всю площадь (кроп по верху) со шторкой,
+     * бейдж Тето, круглая кнопка «Далее», название/play снизу и линия прогресса.
+     */
+    private fun buildSquareViews(
+        context: Context,
+        state: WidgetPreviewState,
+        rawCover: Bitmap?,
+        palette: WidgetPalette
+    ): RemoteViews {
+        val views = RemoteViews(context.packageName, R.layout.widget_player_square)
+        val accent = palette.fgPrimary
+        val onAccent = WidgetColorExtractor.ensureReadableForeground(accent, 0xFFFFFFFF.toInt())
+
+        views.setInt(R.id.widget_square_border, "setColorFilter", palette.fgInactive)
+
+        // Фон: обложка целиком + шторка 35/60/95 % цвета подложки, кроп по верхнему краю
+        if (rawCover != null) {
+            views.setImageViewBitmap(
+                R.id.widget_square_cover_backdrop,
+                createScrimmedCoverBitmap(
+                    raw = rawCover,
+                    bgColor = palette.cardBg,
+                    outWidth = 320,
+                    outHeight = 320,
+                    coverAlpha = 255,
+                    scrimTop = 0x59,
+                    scrimMid = 0x99,
+                    scrimBottom = 0xF2,
+                    alignTop = true
+                )
+            )
+            views.setViewVisibility(R.id.widget_square_cover_backdrop, View.VISIBLE)
+        } else {
+            views.setViewVisibility(R.id.widget_square_cover_backdrop, View.GONE)
+        }
+
+        // Бейдж Тето: акцентная подложка + светлый силуэт
+        views.setInt(R.id.widget_square_badge_bg, "setColorFilter", accent)
+        views.setInt(R.id.widget_square_badge_icon, "setColorFilter", onAccent)
+        views.setInt(
+            R.id.widget_square_btn_next_bg,
+            "setColorFilter",
+            WidgetColorExtractor.withAlpha(palette.coverPlaceholderBg, 0xCC)
+        )
+        views.setInt(R.id.widget_square_btn_next_border, "setColorFilter", palette.fgInactive)
+        views.setInt(R.id.widget_square_btn_next, "setColorFilter", accent)
+
+        views.setTextViewText(R.id.widget_square_title, state.title)
+        views.setTextColor(R.id.widget_square_title, accent)
+        views.setTextViewText(R.id.widget_square_artist, state.artist)
+        views.setTextColor(R.id.widget_square_artist, palette.fgSecondary)
+
+        views.setImageViewResource(
+            R.id.widget_square_btn_play_pause,
+            if (state.isPlaying) SharedR.drawable.ic_widget_pause else SharedR.drawable.ic_widget_play
+        )
+        views.setInt(R.id.widget_square_play_bg, "setColorFilter", accent)
+        views.setInt(R.id.widget_square_btn_play_pause, "setColorFilter", onAccent)
+
+        // Линия прогресса 3dp во всю ширину
+        views.setInt(R.id.widget_square_progress_track, "setColorFilter", palette.coverPlaceholderBg)
+        views.setInt(R.id.widget_square_progress_fill, "setColorFilter", accent)
+        val level = if (state.durationMs > 0L) {
+            ((state.positionMs.toDouble() / state.durationMs.toDouble()) * 10000.0)
+                .roundToInt()
+                .coerceIn(0, 10000)
+        } else {
+            0
+        }
+        views.setInt(R.id.widget_square_progress_fill, "setImageLevel", level)
+
+        val openAppPi = createOpenAppPendingIntent(context)
+        views.setOnClickPendingIntent(R.id.widget_square_root, openAppPi)
+        views.setOnClickPendingIntent(R.id.widget_square_badge, openAppPi)
+        views.setOnClickPendingIntent(R.id.widget_square_track_info, openAppPi)
+        views.setOnClickPendingIntent(
+            R.id.widget_square_btn_next,
+            createActionPendingIntent(context, ACTION_WIDGET_NEXT, 121)
+        )
+        views.setOnClickPendingIntent(
+            R.id.widget_square_btn_play_pause,
+            createActionPendingIntent(context, ACTION_WIDGET_PLAY_PAUSE, 122)
+        )
+
+        return views
+    }
+
+    /**
+     * Фоновый битмап для виджетов 4×2 и 2×2: подложка цвета cardBg, поверх — центр-кроп обложки
+     * с прозрачностью (для 2×2 — с привязкой к верхнему краю), сверху — вертикальная шторка
+     * тем же цветом (альфы на стопах 0 / 50 / 100 %).
+     */
+    private fun createScrimmedCoverBitmap(
+        raw: Bitmap,
+        bgColor: Int,
+        outWidth: Int,
+        outHeight: Int,
+        coverAlpha: Int,
+        scrimTop: Int,
+        scrimMid: Int,
+        scrimBottom: Int,
+        alignTop: Boolean
+    ): Bitmap {
+        val out = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(bgColor)
+
+        val scale = max(outWidth / raw.width.toFloat(), outHeight / raw.height.toFloat())
+        val drawWidth = (raw.width * scale).roundToInt().coerceAtLeast(1)
+        val drawHeight = (raw.height * scale).roundToInt().coerceAtLeast(1)
+        val left = (outWidth - drawWidth) / 2
+        val top = if (alignTop) 0 else (outHeight - drawHeight) / 2
+        val coverPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        coverPaint.alpha = coverAlpha.coerceIn(0, 255)
+        canvas.drawBitmap(raw, null, Rect(left, top, left + drawWidth, top + drawHeight), coverPaint)
+
+        val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        scrimPaint.shader = LinearGradient(
+            0f, 0f, 0f, outHeight.toFloat(),
+            intArrayOf(
+                WidgetColorExtractor.withAlpha(bgColor, scrimTop),
+                WidgetColorExtractor.withAlpha(bgColor, scrimMid),
+                WidgetColorExtractor.withAlpha(bgColor, scrimBottom)
+            ),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, outWidth.toFloat(), outHeight.toFloat(), scrimPaint)
+        return out
+    }
+
+    /** «1:23» / «1:02:03» для таймингов виджета 4×2. */
+    private fun formatTrackTime(ms: Long): String {
+        if (ms <= 0L) return "0:00"
+        val totalSeconds = ms / 1000L
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%d:%02d", minutes, seconds)
+        }
     }
 
     private fun createOpenAppPendingIntent(context: Context): PendingIntent {

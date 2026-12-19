@@ -1,4 +1,5 @@
 package com.myplayer.app
+import com.myplayer.app.shared.R as SharedR
 import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
@@ -70,6 +71,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -89,10 +91,12 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -218,6 +222,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -257,6 +262,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
@@ -420,7 +426,10 @@ class MainActivity : ComponentActivity() {
                 amoledBlack = uiState.amoledBlack,
                 vividTheme = uiState.vividTheme
             ) {
-                PlayerRootScreen(viewModel = playerViewModel, uiState = uiState)
+                // Брейкпоинты считаются от фактического размера корневого контейнера
+                ProvideAdaptiveLayout {
+                    PlayerRootScreen(viewModel = playerViewModel, uiState = uiState)
+                }
             }
         }
     }
@@ -453,6 +462,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     val uiScope = rememberCoroutineScope()
     val titleScale = remember { Animatable(1f) }
     val isGlitchTheme = LocalIsGlitchTheme.current
+    // Адаптивные параметры от фактического размера корневого контейнера (см. AdaptiveLayout.kt)
+    val adaptive = LocalAdaptiveLayout.current
 
     val audioPermission = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_AUDIO
@@ -706,6 +717,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     var isSpotifyAuthDialogOpen by remember { mutableStateOf(false) }
     var isSoundCloudAuthDialogOpen by remember { mutableStateOf(false) }
     var isYouTubeAuthDialogOpen by remember { mutableStateOf(false) }
+    var isYouTubeDiagnosticsOpen by remember { mutableStateOf(false) }
     var pendingReactionConfirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var isThemeDialogOpen by remember { mutableStateOf(false) }
     var isAppIconDialogOpen by remember { mutableStateOf(false) }
@@ -745,6 +757,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     var isEarnCoinsDialogOpen by remember { mutableStateOf(false) }
     var isMusicPassportOpen by remember { mutableStateOf(false) }
     var isLyricsEditorOpen by remember { mutableStateOf(false) }
+    // Запрос от планшетного мини-плеера: развернуть плеер сразу с открытой очередью
+    var queueOpenRequest by remember { mutableStateOf(false) }
     val isAnyGameOpen = isTetrisOpen || isSekaiOpen || isMinesweeperOpen || isCheckersOpen || isChessOpen || isBattleshipOpen || isDinoOpen || isSnakeOpen || isDurakOpen || isZombieOpen || isNamelessDeityOpen || isGachaOpen || isGlobalChatOpen || activeCommunityGameId != null
     LaunchedEffect(uiState.currentTrack == null) {
         if (uiState.currentTrack == null && localPlayerSheet.isVisible) {
@@ -834,11 +848,19 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     val mainTracksListState = rememberLazyListState()
     val albumTracksListState = rememberLazyListState()
     val playlistTracksListState = rememberLazyListState()
+    // Состояния прокрутки сетки альбомов и «Моей волны» живут в корне,
+    // чтобы переживать смену режима навигации (шторка ↔ рейка ↔ постоянная панель) при изменении ширины окна
+    val albumGridListState = rememberLazyGridState()
+    val waveScrollState = rememberScrollState()
     var locateRequestNonce by remember { mutableIntStateOf(0) }
     var highlightedTrackId by remember { mutableStateOf<Long?>(null) }
 
     val filteredTracks = remember(uiState.tracks, uiState.searchQuery, uiState.sortOption, uiState.sortAscending) { uiState.filteredTracks }
-    val filteredTrackRows = remember(filteredTracks) { filteredTracks.chunked(2) }
+    // Колонки сетки треков: 2 на телефоне, адаптивное число на планшете (по ширине области контента)
+    val trackGridColumns = if (adaptive.isTabletLayout) {
+        adaptive.adaptiveGridColumns(preferredPhoneColumns = 2, minItemWidthDp = 180f, availableWidth = adaptive.contentWidth)
+    } else 2
+    val filteredTrackRows = remember(filteredTracks, trackGridColumns) { filteredTracks.chunked(trackGridColumns) }
     val albums = remember(
         uiState.tracks,
         uiState.sortOption,
@@ -876,6 +898,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     val latestOpenedAlbum by rememberUpdatedState(openedAlbum)
     val latestOpenedPlaylist by rememberUpdatedState(openedPlaylist)
     val latestTrackViewStyle by rememberUpdatedState(uiState.trackViewStyle)
+    val latestTrackGridColumns by rememberUpdatedState(trackGridColumns)
 
     LaunchedEffect(openedAlbumKey, openedAlbum) { if (openedAlbumKey != null && openedAlbum == null) openedAlbumKey = null }
     LaunchedEffect(openedPlaylistId, openedPlaylist) { if (openedPlaylistId != null && openedPlaylist == null) openedPlaylistId = null }
@@ -897,7 +920,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             else -> {
                 val idx = latestFilteredTracks.indexOfFirst { it.id == targetId }
                 if (idx >= 0) {
-                    val itemIdx = if (latestTrackViewStyle == TrackViewStyle.GRID_2) (idx / 2) else idx
+                    val itemIdx = if (latestTrackViewStyle == TrackViewStyle.GRID_2) (idx / latestTrackGridColumns) else idx
                     mainTracksListState.animateScrollToItem(itemIdx, -200)
                 }
             }
@@ -995,6 +1018,38 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         }.getOrDefault("2.1")
     }
 
+    fun isTrackLiked(t: AudioTrack): Boolean = when (t.source) {
+        TrackSource.LOCAL -> t.id in uiState.likedLocalTrackIds
+        TrackSource.YANDEX_MUSIC -> t.remoteTrackId != null && t.remoteTrackId in yandexAccountState.likedTrackIds
+        TrackSource.SOUNDCLOUD -> t.remoteTrackId != null && t.remoteTrackId in soundCloudAccountState.likedTrackIds
+        TrackSource.YOUTUBE_MUSIC -> t.remoteTrackId != null && t.remoteTrackId in youTubeAccountState.likedVideoIds
+    }
+
+    // Общая логика лайка с подтверждением — для полного плеера и планшетного мини-плеера
+    fun toggleTrackLikeWithConfirm(t: AudioTrack) {
+        val label = if (isTrackLiked(t)) "Убрать лайк «${t.title}»" else "Поставить лайк «${t.title}»"
+        pendingReactionConfirm = label to {
+            when (t.source) {
+                TrackSource.LOCAL -> {
+                    val liked = viewModel.toggleTrackWaveLike(t)
+                    Toast.makeText(context, if (liked) "Добавлено в любимые (Моя волна)" else "Убрано из любимых", Toast.LENGTH_SHORT).show()
+                }
+                TrackSource.YANDEX_MUSIC -> {
+                    val liked = YandexMusicManager.toggleLike(t)
+                    Toast.makeText(context, if (liked) "Добавлено в «Мне нравится» ЯМ" else "Убрано из «Мне нравится» ЯМ", Toast.LENGTH_SHORT).show()
+                }
+                TrackSource.SOUNDCLOUD -> {
+                    val liked = SoundCloudManager.toggleLike(t)
+                    Toast.makeText(context, if (liked) "Добавлено в лайки SoundCloud" else "Убрано из лайков SoundCloud", Toast.LENGTH_SHORT).show()
+                }
+                TrackSource.YOUTUBE_MUSIC -> {
+                    val liked = YouTubeMusicManager.toggleLike(t)
+                    Toast.makeText(context, if (liked) "Добавлено в понравившиеся YouTube Music" else "Убрано из понравившихся YouTube Music", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1024,78 +1079,82 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             val drawerGesturesAllowed = drawerState.isOpen ||
                     (libraryPagerState.currentPage == 0 && !isInsideSubScreen && !isSelectionMode && !isFullPlayerOpen && !isAnyGameOpen)
 
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                gesturesEnabled = drawerGesturesAllowed,
-                drawerContent = {
-                    TelegramStyleSettingsDrawer(
-                        currentTheme = uiState.appTheme,
-                        amoledBlack = uiState.amoledBlack,
-                        currentCoverStyle = uiState.coverStyle,
-                        currentControlsLayout = uiState.controlsLayout,
-                        equalizerState = uiState.equalizerState,
-                        gachaState = gachaState,
-                        yandexAccountState = yandexAccountState,
-                        spotifyAccountState = spotifyAccountState,
-                        soundCloudAccountState = soundCloudAccountState,
-                        youTubeAccountState = youTubeAccountState,
-                        tracksCount = uiState.tracks.size,
-                        albumsCount = albums.size,
-                        playlistsCount = uiState.playlists.size,
-                        appVersion = appVersion,
-                        currentAppIcon = currentAppIcon,
-                        accountAuth = GlobalLeaderboardManager.authState,
-                        messengerAvatarUrl = messengerState.myProfile?.avatarUrl.orEmpty(),
-                        messengerAvatarColor = messengerState.myProfile?.avatarColor ?: "#E63956",
-                        onOpenAccount = {
-                            uiScope.launch { drawerState.close() }
-                            isAccountManagementDialogOpen = true
-                        },
-                        onOpenAppIconPicker = {
-                            uiScope.launch { drawerState.close() }
-                            isAppIconDialogOpen = true
-                        },
-                        onOpenPassport = {
-                            uiScope.launch { drawerState.close() }
-                            isMusicPassportOpen = true
-                        },
-                        onOpenEarnCoins = {
-                            uiScope.launch { drawerState.close() }
-                            isEarnCoinsDialogOpen = true
-                        },
-                        onOpenStreamings = {
-                            uiScope.launch { drawerState.close() }
-                            isStreamingsDialogOpen = true
-                        },
-                        onOpenEqualizer = {
-                            uiScope.launch { drawerState.close() }
-                            isEqualizerDialogOpen = true
-                        },
-                        onOpenGacha = {
-                            uiScope.launch { drawerState.close() }
-                            isGachaOpen = true
-                        },
-                        onOpenThemes = {
-                            uiScope.launch { drawerState.close() }
-                            isThemeDialogOpen = true
-                        },
-                        onOpenUpdatesAndInfo = {
-                            uiScope.launch { drawerState.close() }
-                            isAboutDialogOpen = true
-                        },
-                        onOpenTelegram = {
-                            uiScope.launch { drawerState.close() }
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(UPDATES_TELEGRAM_URL))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }.onFailure {
-                                Toast.makeText(context, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show()
-                            }
+            // Боковое меню: одно и то же содержимое для шторки/рейки (телефон, малый планшет)
+            // и для постоянной панели (планшет). Все колбэки закрывают шторку — для постоянной панели это no-op.
+            val isPermanentDrawer = adaptive.navMode == AdaptiveNavMode.PERMANENT_DRAWER
+            val settingsDrawer: @Composable () -> Unit = {
+                TelegramStyleSettingsDrawer(
+                    permanent = isPermanentDrawer,
+                    currentTheme = uiState.appTheme,
+                    amoledBlack = uiState.amoledBlack,
+                    currentCoverStyle = uiState.coverStyle,
+                    currentControlsLayout = uiState.controlsLayout,
+                    equalizerState = uiState.equalizerState,
+                    gachaState = gachaState,
+                    yandexAccountState = yandexAccountState,
+                    spotifyAccountState = spotifyAccountState,
+                    soundCloudAccountState = soundCloudAccountState,
+                    youTubeAccountState = youTubeAccountState,
+                    tracksCount = uiState.tracks.size,
+                    albumsCount = albums.size,
+                    playlistsCount = uiState.playlists.size,
+                    appVersion = appVersion,
+                    currentAppIcon = currentAppIcon,
+                    accountAuth = GlobalLeaderboardManager.authState,
+                    messengerAvatarUrl = messengerState.myProfile?.avatarUrl.orEmpty(),
+                    messengerAvatarColor = messengerState.myProfile?.avatarColor ?: "#E63956",
+                    onOpenAccount = {
+                        uiScope.launch { drawerState.close() }
+                        isAccountManagementDialogOpen = true
+                    },
+                    onOpenAppIconPicker = {
+                        uiScope.launch { drawerState.close() }
+                        isAppIconDialogOpen = true
+                    },
+                    onOpenPassport = {
+                        uiScope.launch { drawerState.close() }
+                        isMusicPassportOpen = true
+                    },
+                    onOpenEarnCoins = {
+                        uiScope.launch { drawerState.close() }
+                        isEarnCoinsDialogOpen = true
+                    },
+                    onOpenStreamings = {
+                        uiScope.launch { drawerState.close() }
+                        isStreamingsDialogOpen = true
+                    },
+                    onOpenEqualizer = {
+                        uiScope.launch { drawerState.close() }
+                        isEqualizerDialogOpen = true
+                    },
+                    onOpenGacha = {
+                        uiScope.launch { drawerState.close() }
+                        isGachaOpen = true
+                    },
+                    onOpenThemes = {
+                        uiScope.launch { drawerState.close() }
+                        isThemeDialogOpen = true
+                    },
+                    onOpenUpdatesAndInfo = {
+                        uiScope.launch { drawerState.close() }
+                        isAboutDialogOpen = true
+                    },
+                    onOpenTelegram = {
+                        uiScope.launch { drawerState.close() }
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(UPDATES_TELEGRAM_URL))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(intent)
+                        }.onFailure {
+                            Toast.makeText(context, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show()
                         }
-                    )
-                }
-            ) {
+                    }
+                )
+            }
+
+            // Медиатека: одна и та же композиция для всех режимов навигации,
+            // поэтому переключение шторка ↔ рейка ↔ панель при изменении ширины окна её не пересоздаёт заново вручную.
+            val libraryContent: @Composable () -> Unit = {
                 val showMainBgCover = uiState.backgroundCoverEnabled && uiState.currentTrack != null
                 Box(
                     modifier = Modifier
@@ -1182,7 +1241,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             openedAlbumKey = null; openedPlaylistId = null
                                             if (isSearchOpen) { viewModel.onSearchQueryChange(""); isSearchOpen = false }
                                         }) { Icon(Icons.Rounded.ChevronLeft, "Назад", modifier = Modifier.size(30.dp)) }
-                                    } else {
+                                    } else if (!isPermanentDrawer) {
+                                        // На планшете с постоянной панелью кнопка меню не нужна
                                         IconButton(onClick = { uiScope.launch { drawerState.open() } }) {
                                             Icon(Icons.Rounded.Menu, "Меню")
                                         }
@@ -1440,14 +1500,31 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                     },
                     bottomBar = {
                         uiState.currentTrack?.let { track ->
-                            MiniPlayerBar(
-                                track = track, isPlaying = uiState.isPlaying, playbackSyncFlow = viewModel.playbackSync,
-                                isClockActive = !isFullPlayerOpen && !isAnyGameOpen,
-                                expandDragModifier = Modifier.playerSheetExpandDrag(localPlayerSheet, rootHeightPx),
-                                onClick = { localPlayerSheet.expand() },
-                                onLongClick = ::locateCurrentlyPlayingTrack,
-                                onTogglePlayPause = viewModel::togglePlayPause, onSkipNext = viewModel::skipNext
-                            )
+                            if (adaptive.isTabletLayout) {
+                                // Планшет: сбалансированная плавающая панель вместо растянутой на весь экран полосы
+                                TabletMiniPlayerBar(
+                                    track = track, isPlaying = uiState.isPlaying, isLiked = isTrackLiked(track),
+                                    playbackSyncFlow = viewModel.playbackSync,
+                                    isClockActive = !isFullPlayerOpen && !isAnyGameOpen,
+                                    expandDragModifier = Modifier.playerSheetExpandDrag(localPlayerSheet, rootHeightPx),
+                                    onClick = { localPlayerSheet.expand() },
+                                    onLongClick = ::locateCurrentlyPlayingTrack,
+                                    onTogglePlayPause = viewModel::togglePlayPause,
+                                    onSkipPrevious = viewModel::skipPrevious,
+                                    onSkipNext = viewModel::skipNext,
+                                    onToggleLike = { toggleTrackLikeWithConfirm(track) },
+                                    onOpenQueue = { queueOpenRequest = true; localPlayerSheet.expand() }
+                                )
+                            } else {
+                                MiniPlayerBar(
+                                    track = track, isPlaying = uiState.isPlaying, playbackSyncFlow = viewModel.playbackSync,
+                                    isClockActive = !isFullPlayerOpen && !isAnyGameOpen,
+                                    expandDragModifier = Modifier.playerSheetExpandDrag(localPlayerSheet, rootHeightPx),
+                                    onClick = { localPlayerSheet.expand() },
+                                    onLongClick = ::locateCurrentlyPlayingTrack,
+                                    onTogglePlayPause = viewModel::togglePlayPause, onSkipNext = viewModel::skipNext
+                                )
+                            }
                         }
                     }
                 ) { innerPadding ->
@@ -1483,7 +1560,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
 
                                 openedAlbum != null -> {
                                     if (activeAlbumTracks.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
-                                    else LazyColumn(state = albumTracksListState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 8.dp, bottom = 76.dp)) {
+                                    else AdaptiveContentContainer {
+                                    LazyColumn(state = albumTracksListState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 8.dp, bottom = 76.dp)) {
                                         item(key = "album_header", contentType = "action") {
                                             AlbumDetailHeader(
                                                 album = openedAlbum,
@@ -1505,6 +1583,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                 onDelete = { requestDeleteTracks(listOf(track)) }
                                             )
                                         }
+                                    }
                                     }
                                 }
 
@@ -1651,7 +1730,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                     onSubmitSearch = YouTubeMusicManager::submitSearchNow,
                                                     onOpenPlaylist = YouTubeMusicManager::openPlaylist,
                                                     onClosePlaylist = YouTubeMusicManager::closePlaylist,
-                                                    onRelogin = { isYouTubeAuthDialogOpen = true }
+                                                    onRelogin = { isYouTubeAuthDialogOpen = true },
+                                                    onRunDiagnostics = { isYouTubeDiagnosticsOpen = true }
                                                 )
                                             }
 
@@ -1659,10 +1739,11 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                 if (uiState.tracks.isEmpty()) {
                                                     EmptyLibraryView(hasSearchQuery = false, onRefresh = viewModel::loadLocalMusic)
                                                 } else {
+                                                    AdaptiveContentContainer {
                                                     Column(
                                                         modifier = Modifier
                                                             .fillMaxSize()
-                                                            .verticalScroll(rememberScrollState())
+                                                            .verticalScroll(waveScrollState)
                                                             .padding(top = 4.dp, bottom = 84.dp),
                                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                                     ) {
@@ -1710,12 +1791,14 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                             onOpenTasteProfile = { isTasteProfileDialogOpen = true }
                                                         )
                                                     }
+                                                    }
                                                 }
                                             }
 
                                             LibraryTab.TRACKS -> {
                                                 if (filteredTracks.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
-                                                else LazyColumn(state = mainTracksListState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 76.dp)) {
+                                                else AdaptiveContentContainer {
+                                                LazyColumn(state = mainTracksListState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 76.dp)) {
                                                     when (uiState.trackViewStyle) {
                                                         TrackViewStyle.LIST, TrackViewStyle.COMPACT_LIST -> {
                                                             val isCompact = uiState.trackViewStyle == TrackViewStyle.COMPACT_LIST
@@ -1766,6 +1849,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                             }
                                                         }
                                                     }
+                                                    }
                                                 }
                                             }
 
@@ -1774,8 +1858,19 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                 else when (uiState.albumViewStyle) {
                                                     AlbumViewStyle.GRID_2, AlbumViewStyle.GRID_3 -> {
                                                         val isCompact = uiState.albumViewStyle == AlbumViewStyle.GRID_3
+                                                        // Сетка альбомов: 2/3 колонки на телефоне, адаптивное число на планшете
+                                                        val preferredAlbumColumns = if (isCompact) 3 else 2
+                                                        val albumGridColumns = if (adaptive.isTabletLayout) {
+                                                            adaptive.adaptiveGridColumns(
+                                                                preferredPhoneColumns = preferredAlbumColumns,
+                                                                minItemWidthDp = if (isCompact) 140f else 180f,
+                                                                availableWidth = adaptive.contentWidth
+                                                            )
+                                                        } else preferredAlbumColumns
+                                                        AdaptiveContentContainer {
                                                         LazyVerticalGrid(
-                                                            columns = GridCells.Fixed(if (isCompact) 3 else 2),
+                                                            columns = GridCells.Fixed(albumGridColumns),
+                                                            state = albumGridListState,
                                                             modifier = Modifier.fillMaxSize(),
                                                             contentPadding = PaddingValues(
                                                                 start = if (isCompact) 10.dp else 12.dp,
@@ -1793,9 +1888,11 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                                 }
                                                             }
                                                         }
+                                                        }
                                                     }
 
                                                     AlbumViewStyle.LIST -> {
+                                                        AdaptiveContentContainer {
                                                         LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 76.dp)) {
                                                             items(filteredAlbums, key = { it.key }, contentType = { "album_list" }) { album ->
                                                                 AlbumListItem(album = album) {
@@ -1803,6 +1900,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                                                     openedAlbumKey = album.key
                                                                 }
                                                             }
+                                                        }
                                                         }
                                                     }
                                                 }
@@ -1829,6 +1927,52 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                         }
                     }
                 }
+                    }
+                }
+            }
+
+            if (isPermanentDrawer) {
+                // Планшет в альбоме: постоянная боковая панель слева, разделы всегда под рукой
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(adaptive.permanentDrawerWidth)
+                            .background(MaterialTheme.colorScheme.surface)
+                    ) {
+                        settingsDrawer()
+                    }
+                    VerticalDivider(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxHeight()
+                    )
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) { libraryContent() }
+                }
+            } else {
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    gesturesEnabled = drawerGesturesAllowed,
+                    drawerContent = settingsDrawer
+                ) {
+                    if (adaptive.navMode == AdaptiveNavMode.NAVIGATION_RAIL) {
+                        // Малый планшет / раскрытая «книжка»: компактная рейка слева, полное меню — по кнопке сверху
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            AdaptiveNavigationRail(
+                                modifier = Modifier.fillMaxHeight(),
+                                onOpenMenu = { uiScope.launch { drawerState.open() } },
+                                items = listOf(
+                                    AdaptiveRailItem(Icons.Rounded.Person, "Аккаунт") { isAccountManagementDialogOpen = true },
+                                    AdaptiveRailItem(Icons.Rounded.GraphicEq, "Стриминги") { isStreamingsDialogOpen = true },
+                                    AdaptiveRailItem(Icons.Rounded.Equalizer, "Эквалайзер", highlighted = uiState.equalizerState.enabled) { isEqualizerDialogOpen = true },
+                                    AdaptiveRailItem(Icons.Rounded.AutoAwesome, "Гача") { isGachaOpen = true },
+                                    AdaptiveRailItem(Icons.Rounded.Palette, "Темы") { isThemeDialogOpen = true },
+                                    AdaptiveRailItem(Icons.Rounded.Info, "Инфо") { isAboutDialogOpen = true }
+                                )
+                            )
+                            Box(modifier = Modifier.weight(1f).fillMaxHeight()) { libraryContent() }
+                        }
+                    } else {
+                        libraryContent()
                     }
                 }
             }
@@ -1870,6 +2014,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                             viewModel.cancelSleepTimer()
                             Toast.makeText(context, "Таймер сна выключен", Toast.LENGTH_SHORT).show()
                         },
+                        openQueueOnStart = queueOpenRequest,
+                        onQueueOpenRequestConsumed = { queueOpenRequest = false },
                         gachaEffectId = gachaState.equippedEffectId,
                         gachaFrameId = gachaState.equippedFrameId,
                         gachaAuraCardId = null,
@@ -1884,35 +2030,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                         collapseDragModifier = Modifier.playerSheetCollapseDrag(localPlayerSheet, rootHeightPx),
                         onCollapse = { localPlayerSheet.collapse() },
                         onAddToPlaylist = { tracksForPlaylistDialog = listOf(currentTrack) },
-                        onToggleTrackLike = { t ->
-                            val alreadyLiked = when (t.source) {
-                                TrackSource.LOCAL -> t.id in uiState.likedLocalTrackIds
-                                TrackSource.YANDEX_MUSIC -> t.remoteTrackId != null && t.remoteTrackId in yandexAccountState.likedTrackIds
-                                TrackSource.SOUNDCLOUD -> t.remoteTrackId != null && t.remoteTrackId in soundCloudAccountState.likedTrackIds
-                                TrackSource.YOUTUBE_MUSIC -> t.remoteTrackId != null && t.remoteTrackId in youTubeAccountState.likedVideoIds
-                            }
-                            val label = if (alreadyLiked) "Убрать лайк «${t.title}»" else "Поставить лайк «${t.title}»"
-                            pendingReactionConfirm = label to {
-                                when (t.source) {
-                                    TrackSource.LOCAL -> {
-                                        val liked = viewModel.toggleTrackWaveLike(t)
-                                        Toast.makeText(context, if (liked) "Добавлено в любимые (Моя волна)" else "Убрано из любимых", Toast.LENGTH_SHORT).show()
-                                    }
-                                    TrackSource.YANDEX_MUSIC -> {
-                                        val liked = YandexMusicManager.toggleLike(t)
-                                        Toast.makeText(context, if (liked) "Добавлено в «Мне нравится» ЯМ" else "Убрано из «Мне нравится» ЯМ", Toast.LENGTH_SHORT).show()
-                                    }
-                                    TrackSource.SOUNDCLOUD -> {
-                                        val liked = SoundCloudManager.toggleLike(t)
-                                        Toast.makeText(context, if (liked) "Добавлено в лайки SoundCloud" else "Убрано из лайков SoundCloud", Toast.LENGTH_SHORT).show()
-                                    }
-                                    TrackSource.YOUTUBE_MUSIC -> {
-                                        val liked = YouTubeMusicManager.toggleLike(t)
-                                        Toast.makeText(context, if (liked) "Добавлено в понравившиеся YouTube Music" else "Убрано из понравившихся YouTube Music", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        },
+                        onToggleTrackLike = ::toggleTrackLikeWithConfirm,
                         onDislikeTrack = { t ->
                             pendingReactionConfirm = "Поставить дизлайк «${t.title}»" to {
                                 when (t.source) {
@@ -2114,26 +2232,33 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         }
 
         AnimatedVisibility(visible = isNamelessDeityOpen, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
-            NamelessDeityScreen(
-                appTheme = uiState.appTheme,
-                amoledBlack = uiState.amoledBlack,
-                onPauseMainMusic = { if (uiState.isPlaying) viewModel.togglePlayPause() },
-                onUnlockGlitchTheme = {
-                    val bonus = GachaManager.recordBossVictory(context)
-                    if (!isGlitchThemeUnlocked) {
+            // Планшет: арена босса вписывается в «телефонную» пропорцию и центрируется —
+            // относительное управление пальцем и расчёты движка остаются исходными
+            AdaptiveGameStage(
+                aspectRatio = 0.625f,
+                modifier = Modifier.fillMaxSize().background(Color(0xFF04050B))
+            ) {
+                NamelessDeityScreen(
+                    appTheme = uiState.appTheme,
+                    amoledBlack = uiState.amoledBlack,
+                    onPauseMainMusic = { if (uiState.isPlaying) viewModel.togglePlayPause() },
+                    onUnlockGlitchTheme = {
+                        val bonus = GachaManager.recordBossVictory(context)
+                        if (!isGlitchThemeUnlocked) {
+                            isGlitchThemeUnlocked = true
+                            Toast.makeText(context, "Разблокирована тема GLITCH + $bonus монет!", Toast.LENGTH_LONG).show()
+                        } else if (bonus > 0) {
+                            Toast.makeText(context, "Награда за босса: +$bonus монет!", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onActivateGlitchTheme = {
                         isGlitchThemeUnlocked = true
-                        Toast.makeText(context, "Разблокирована тема GLITCH + $bonus монет!", Toast.LENGTH_LONG).show()
-                    } else if (bonus > 0) {
-                        Toast.makeText(context, "Награда за босса: +$bonus монет!", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                onActivateGlitchTheme = {
-                    isGlitchThemeUnlocked = true
-                    viewModel.selectTheme(AppTheme.GLITCH)
-                    Toast.makeText(context, "Активирована тема G L I T C H // ▓░", Toast.LENGTH_SHORT).show()
-                },
-                onClose = { isNamelessDeityOpen = false }
-            )
+                        viewModel.selectTheme(AppTheme.GLITCH)
+                        Toast.makeText(context, "Активирована тема G L I T C H // ▓░", Toast.LENGTH_SHORT).show()
+                    },
+                    onClose = { isNamelessDeityOpen = false }
+                )
+            }
         }
 
         AnimatedVisibility(visible = isGachaOpen, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
@@ -2459,10 +2584,12 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (iconRes != null) {
-                                    Image(
+                                    // Однотонный вектор: цвет задаёт текущая тема
+                                    Icon(
                                         painter = painterResource(iconRes),
                                         contentDescription = null,
-                                        modifier = Modifier.size(26.dp)
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 } else if (icon != null) {
                                     Icon(
@@ -2539,10 +2666,12 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Image(
+                                    // Однотонный вектор: цвет задаёт текущая тема
+                                    Icon(
                                         painter = painterResource(iconRes),
                                         contentDescription = title,
-                                        modifier = Modifier.size(30.dp)
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(28.dp)
                                     )
                                 }
                                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2658,7 +2787,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         isArcadeDialogOpen = false; isSnakeOpen = true
                                     }
                                     HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-                                    CompactGameItem(iconRes = R.drawable.ic_game_arcade, title = "Зомби-шутер", subtitle = "Волны зомби • 4 оружия • Боссы") {
+                                    CompactGameItem(iconRes = SharedR.drawable.ic_game_arcade, title = "Зомби-шутер", subtitle = "Волны зомби • 4 оружия • Боссы") {
                                         GachaManager.recordMiniGamePlayed(context)
                                         isArcadeDialogOpen = false; isZombieOpen = true
                                     }
@@ -2708,7 +2837,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         OnlineGameGridCard(
-                                            iconRes = R.drawable.ic_game_durak,
+                                            iconRes = SharedR.drawable.ic_game_durak,
                                             title = "Дурак",
                                             gameKey = "DURAK",
                                             modifier = Modifier.weight(1f)
@@ -2717,7 +2846,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             isArcadeDialogOpen = false; isDurakOpen = true
                                         }
                                         OnlineGameGridCard(
-                                            iconRes = R.drawable.ic_game_chess,
+                                            iconRes = SharedR.drawable.ic_game_chess,
                                             title = "Шахматы",
                                             gameKey = "CHESS",
                                             modifier = Modifier.weight(1f)
@@ -2731,7 +2860,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         OnlineGameGridCard(
-                                            iconRes = R.drawable.ic_game_checkers,
+                                            iconRes = SharedR.drawable.ic_game_checkers,
                                             title = "Шашки",
                                             gameKey = "CHECKERS",
                                             modifier = Modifier.weight(1f)
@@ -2740,7 +2869,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             isArcadeDialogOpen = false; isCheckersOpen = true
                                         }
                                         OnlineGameGridCard(
-                                            iconRes = R.drawable.ic_game_battleship,
+                                            iconRes = SharedR.drawable.ic_game_battleship,
                                             title = "Морской бой",
                                             gameKey = "BATTLESHIP",
                                             modifier = Modifier.weight(1f)
@@ -2991,6 +3120,10 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                     isStreamingsDialogOpen = false
                     isYouTubeAuthDialogOpen = true
                 },
+                onDiagnoseYouTubeMusic = {
+                    isStreamingsDialogOpen = false
+                    isYouTubeDiagnosticsOpen = true
+                },
                 onDismiss = { isStreamingsDialogOpen = false }
             )
         }
@@ -3031,6 +3164,10 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                 },
                 onDismiss = { isYouTubeAuthDialogOpen = false }
             )
+        }
+
+        if (isYouTubeDiagnosticsOpen) {
+            YouTubeDiagnosticsDialog(onDismiss = { isYouTubeDiagnosticsOpen = false })
         }
 
         pendingReactionConfirm?.let { (description, action) ->
@@ -3268,9 +3405,10 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             )
         }
 
-        if (isLyricsEditorOpen && uiState.currentTrack != null) {
+        val lyricsTrack = uiState.currentTrack
+        if (isLyricsEditorOpen && lyricsTrack != null) {
             LyricsEditorDialog(
-                uiState.currentTrack.title, uiState.lyrics?.rawText.orEmpty(),
+                lyricsTrack.title, uiState.lyrics?.rawText.orEmpty(),
                 onSave = { viewModel.saveManualLyrics(it); isLyricsEditorOpen = false },
                 onDismiss = { isLyricsEditorOpen = false }
             )
@@ -3359,7 +3497,7 @@ private fun ScreamerVideoOverlay() {
     val savedVolume = remember {
         runCatching { audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1 }.getOrDefault(-1)
     }
-    val rawResId = R.raw.screamer
+    val rawResId = SharedR.raw.screamer
     var closingStarted by remember { mutableStateOf(false) }
     var fallbackFlash by remember { mutableStateOf(true) }
 
@@ -3571,7 +3709,7 @@ private object MemeSoundPlayer {
             playWithMediaPlayer { setDataSource(customFile.absolutePath) }
         ) return
 
-        val rawResId = R.raw.meme_sound
+        val rawResId = SharedR.raw.meme_sound
         if (rawResId != 0) {
             val played = runCatching {
                 appCtx.resources.openRawResourceFd(rawResId)?.use { afd ->
@@ -4022,7 +4160,7 @@ private fun PlaylistDetailView(
             item("pl_empty") {
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Image(
-                        painter = painterResource(R.drawable.art_teto_empty_library),
+                        painter = painterResource(SharedR.drawable.art_teto_empty_library),
                         contentDescription = null,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.size(124.dp)
@@ -4168,6 +4306,7 @@ private const val UPDATES_TELEGRAM_URL = "https://t.me/BakaBacker0401"
 
 @Composable
 private fun TelegramStyleSettingsDrawer(
+    permanent: Boolean = false,
     currentTheme: AppTheme,
     amoledBlack: Boolean,
     currentCoverStyle: CoverStyle,
@@ -4215,11 +4354,13 @@ private fun TelegramStyleSettingsDrawer(
         append(currentControlsLayout.title)
     }
 
+    // На планшете меню становится постоянной панелью: без скруглённого «листа» и уже телефонной шторки
+    val drawerWidth = if (permanent) LocalAdaptiveLayout.current.permanentDrawerWidth else 304.dp
     ModalDrawerSheet(
-        modifier = Modifier.width(304.dp),
+        modifier = Modifier.width(drawerWidth),
         drawerContainerColor = surface,
         drawerContentColor = onSurface,
-        drawerShape = RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
+        drawerShape = if (permanent) RectangleShape else RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
     ) {
         Column(
             modifier = Modifier
@@ -4621,6 +4762,7 @@ private fun StreamingsDialog(
     onLogoutYouTubeMusic: () -> Unit,
     onReconnectYouTubeMusic: () -> Unit,
     onSwitchYouTubeMusic: () -> Unit,
+    onDiagnoseYouTubeMusic: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -4659,7 +4801,7 @@ private fun StreamingsDialog(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Image(
-                                painter = painterResource(id = R.drawable.ic_streaming_yandex),
+                                painter = painterResource(id = SharedR.drawable.ic_streaming_yandex),
                                 contentDescription = "Яндекс Музыка",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -4700,7 +4842,7 @@ private fun StreamingsDialog(
                                         if (acc != null) "${acc.displayName} (@${acc.login}) • вкладка слева от «Моей волны»"
                                         else "Аккаунт подключён • вкладка слева от «Моей волны»"
                                     } else if (yandexAccountState.lastAccount != null) {
-                                        val last = yandexAccountState.lastAccount
+                                        val last = checkNotNull(yandexAccountState.lastAccount)
                                         "Последний аккаунт: ${last.displayName} (@${last.login})"
                                     } else {
                                         "Войдите в свой аккаунт — музыка, плейлисты и Моя волна ЯМ прямо в плеере"
@@ -4737,7 +4879,7 @@ private fun StreamingsDialog(
                                 }
                             }
                         } else if (yandexAccountState.lastAccount != null) {
-                            val lastYm = yandexAccountState.lastAccount
+                            val lastYm = checkNotNull(yandexAccountState.lastAccount)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4801,7 +4943,7 @@ private fun StreamingsDialog(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Image(
-                                painter = painterResource(id = R.drawable.ic_streaming_spotify),
+                                painter = painterResource(id = SharedR.drawable.ic_streaming_spotify),
                                 contentDescription = "Spotify",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -4842,7 +4984,8 @@ private fun StreamingsDialog(
                                         if (acc != null) "${acc.displayName} • вкладка слева от «Моей волны»"
                                         else "Аккаунт подключён • вкладка слева от «Моей волны»"
                                     } else if (spotifyAccountState.lastAccount != null) {
-                                        "Последний аккаунт: ${spotifyAccountState.lastAccount.displayName}"
+                                        val last = checkNotNull(spotifyAccountState.lastAccount)
+                                        "Последний аккаунт: ${last.displayName}"
                                     } else {
                                         "Официальный вход OAuth PKCE • плейлисты, любимые и Spotify Connect"
                                     },
@@ -4878,7 +5021,7 @@ private fun StreamingsDialog(
                                 }
                             }
                         } else if (spotifyAccountState.lastAccount != null) {
-                            val lastSp = spotifyAccountState.lastAccount
+                            val lastSp = checkNotNull(spotifyAccountState.lastAccount)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4942,7 +5085,7 @@ private fun StreamingsDialog(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Image(
-                                painter = painterResource(id = R.drawable.ic_streaming_soundcloud),
+                                painter = painterResource(id = SharedR.drawable.ic_streaming_soundcloud),
                                 contentDescription = "SoundCloud",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -4987,7 +5130,8 @@ private fun StreamingsDialog(
                                             "Аккаунт подключён • вкладка слева от «Моей волны»"
                                         }
                                     } else if (soundCloudAccountState.lastAccount != null) {
-                                        "Последний аккаунт: ${soundCloudAccountState.lastAccount.username}"
+                                        val last = checkNotNull(soundCloudAccountState.lastAccount)
+                                        "Последний аккаунт: ${last.username}"
                                     } else {
                                         "Лайки, плейлисты, лента и поиск напрямую через 64-bit DSP"
                                     },
@@ -5027,7 +5171,7 @@ private fun StreamingsDialog(
                                 }
                             }
                         } else if (soundCloudAccountState.lastAccount != null) {
-                            val lastSc = soundCloudAccountState.lastAccount
+                            val lastSc = checkNotNull(soundCloudAccountState.lastAccount)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -5091,7 +5235,7 @@ private fun StreamingsDialog(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Image(
-                                painter = painterResource(id = R.drawable.ic_streaming_youtube),
+                                painter = painterResource(id = SharedR.drawable.ic_streaming_youtube),
                                 contentDescription = "YouTube Music",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -5136,7 +5280,8 @@ private fun StreamingsDialog(
                                             "Аккаунт подключён • вкладка слева от «Моей волны»"
                                         }
                                     } else if (youTubeAccountState.lastAccount != null) {
-                                        "Последний аккаунт: ${youTubeAccountState.lastAccount.name}"
+                                        val last = checkNotNull(youTubeAccountState.lastAccount)
+                                        "Последний аккаунт: ${last.name}"
                                     } else {
                                         "Лайки, плейлисты, рекомендации, поиск и тексты через 64-bit DSP"
                                     },
@@ -5176,7 +5321,7 @@ private fun StreamingsDialog(
                                 }
                             }
                         } else if (youTubeAccountState.lastAccount != null) {
-                            val lastYt = youTubeAccountState.lastAccount
+                            val lastYt = checkNotNull(youTubeAccountState.lastAccount)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -5222,6 +5367,12 @@ private fun StreamingsDialog(
                             ) {
                                 Text("Войти в YouTube Music", fontWeight = FontWeight.Bold)
                             }
+                        }
+                        TextButton(
+                            onClick = onDiagnoseYouTubeMusic,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                        ) {
+                            Text("Не играет? Диагностика YouTube Music", fontSize = 12.sp)
                         }
                     }
                 }
@@ -5347,7 +5498,7 @@ private fun AboutAppDialog(
                             )
                         }
                         Text(
-                            text = "Разработчик: Me_Kot.\nПроект создаётся и развивается с душой — все свежие сборки, новости и обратная связь в Telegram-канале @BakaBacker0401.",
+                            text = "Разработчики: Me_Kot и Fergerdeter.\nПроект создаётся и развивается с душой — все свежие сборки, новости и обратная связь в Telegram-канале @BakaBacker0401.",
                             style = MaterialTheme.typography.bodySmall,
                             color = muted
                         )
@@ -5423,7 +5574,7 @@ private fun PermissionScreen(showSettingsHint: Boolean, onRequestPermission: () 
 private fun EmptyLibraryView(hasSearchQuery: Boolean, onRefresh: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Image(
-            painter = painterResource(R.drawable.art_teto_empty_library),
+            painter = painterResource(SharedR.drawable.art_teto_empty_library),
             contentDescription = null,
             contentScale = ContentScale.Fit,
             modifier = Modifier.size(142.dp)
@@ -5947,6 +6098,92 @@ private fun MiniPlayerBar(
     }
 }
 
+/**
+ * Мини-плеер для планшетов: плавающая панель с ограниченной шириной вместо растянутой
+ * на весь экран полосы — обложка и информация слева, управление и лайк/очередь справа.
+ */
+@Composable
+private fun TabletMiniPlayerBar(
+    track: AudioTrack, isPlaying: Boolean, isLiked: Boolean, playbackSyncFlow: StateFlow<PlaybackSyncState>,
+    isClockActive: Boolean,
+    expandDragModifier: Modifier = Modifier,
+    onClick: () -> Unit, onLongClick: () -> Unit, onTogglePlayPause: () -> Unit,
+    onSkipPrevious: () -> Unit, onSkipNext: () -> Unit, onToggleLike: () -> Unit, onOpenQueue: () -> Unit
+) {
+    val bgCoverActive = LocalBackgroundCoverActive.current
+    val maxWidth = LocalAdaptiveLayout.current.miniPlayerMaxWidth
+    val primary = MaterialTheme.colorScheme.primary
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+        Surface(
+            modifier = expandDragModifier
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .widthIn(max = maxWidth),
+            shape = RoundedCornerShape(20.dp),
+            color = if (bgCoverActive) MaterialTheme.colorScheme.surface.copy(alpha = 0.86f) else MaterialTheme.colorScheme.surface,
+            contentColor = onSurface,
+            tonalElevation = if (bgCoverActive) 0.dp else 3.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(66.dp)
+                        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                        .padding(start = 10.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AlbumCover(track.albumArtUri, Modifier.size(46.dp), 10.dp, decodeSizePx = 160)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            track.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            track.artist,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onToggleLike) {
+                        Icon(
+                            if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = if (isLiked) "Убрать лайк" else "Нравится",
+                            tint = if (isLiked) primary else muted
+                        )
+                    }
+                    IconButton(onClick = onSkipPrevious) {
+                        Icon(Icons.Rounded.SkipPrevious, contentDescription = "Предыдущий трек", tint = onSurface)
+                    }
+                    IconButton(onClick = onTogglePlayPause) {
+                        Icon(
+                            if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Пауза" else "Воспроизвести",
+                            tint = primary
+                        )
+                    }
+                    IconButton(onClick = onSkipNext) {
+                        Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий трек", tint = onSurface)
+                    }
+                    IconButton(onClick = onOpenQueue) {
+                        Icon(Icons.Rounded.QueueMusic, contentDescription = "Очередь воспроизведения", tint = muted)
+                    }
+                }
+                SmoothMiniProgressBar(track.durationMs, playbackSyncFlow, isClockActive)
+            }
+        }
+    }
+}
+
 @Composable
 private fun SmoothMiniProgressBar(
     fallbackDurationMs: Long,
@@ -6078,15 +6315,28 @@ private fun FullScreenPlayer(
     onCycleRepeat: () -> Unit, onToggleShuffle: () -> Unit, onSeek: (Long) -> Unit,
     onPlayQueueItem: (Int) -> Unit,
     onSelectQueueItemPreservingPlayState: (Int) -> Unit,
-    onPickLrcFile: () -> Unit, onPickLyricsFolder: () -> Unit, onOpenLyricsEditor: () -> Unit
+    onPickLrcFile: () -> Unit, onPickLyricsFolder: () -> Unit, onOpenLyricsEditor: () -> Unit,
+    // Планшетный мини-плеер может запросить открытие плеера сразу с очередью
+    openQueueOnStart: Boolean = false,
+    onQueueOpenRequestConsumed: () -> Unit = {}
 ) {
     val queueItems = playbackQueue.items
     val sync by playbackSyncFlow.collectAsState()
 
     var showLyrics by remember { mutableStateOf(false) }
-    var isQueueOpen by remember { mutableStateOf(false) }
+    var isQueueOpen by remember { mutableStateOf(openQueueOnStart) }
     var isMoreMenuOpen by remember { mutableStateOf(false) }
     var isSleepTimerDialogOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { if (openQueueOnStart) onQueueOpenRequestConsumed() }
+
+    val adaptive = LocalAdaptiveLayout.current
+    // Планшет и альбом: обложка и управление в двух колонках
+    val useTwoPane = adaptive.useTwoPane
+    // На широком экране тексты и очередь открываются боковой колонкой и не перекрывают плеер
+    val lyricsInSidePanel = adaptive.usePlayerSidePanel && showLyrics
+    val queueInSidePanel = adaptive.usePlayerSidePanel && isQueueOpen
+    // Тексты заменяют обложку только когда для них нет боковой колонки
+    val lyricsReplaceCover = showLyrics && !lyricsInSidePanel
 
     BackHandler(enabled = isSleepTimerDialogOpen) { isSleepTimerDialogOpen = false }
     BackHandler(enabled = !isSleepTimerDialogOpen && isMoreMenuOpen) { isMoreMenuOpen = false }
@@ -6094,7 +6344,7 @@ private fun FullScreenPlayer(
 
     val isSleepTimerActive = sleepTimerRemainingMs != null || sleepTimerEndOfTrack
     val bgColor = MaterialTheme.colorScheme.background
-    val isGradientCoverMode = coverStyle == CoverStyle.GRADIENT && !showLyrics &&
+    val isGradientCoverMode = coverStyle == CoverStyle.GRADIENT && !lyricsReplaceCover &&
         controlsLayout != ControlsLayout.SALT_PLAYER && controlsLayout != ControlsLayout.STELLIO
 
     val hasQueue = queueItems.isNotEmpty()
@@ -6109,9 +6359,9 @@ private fun FullScreenPlayer(
     // Живая синхронизация названия, артиста и длительности прямо с текущей страницей обложки.
     // Если очередь только что перестроилась (например, нажали Shuffle) и Pager ещё не успел
     // прыгнуть на новый индекс текущего трека, не мигаем чужим треком на 1 кадр!
-    val displayedTrack by remember(playbackQueue, track, pagerState, showLyrics, currentQueuePosition) {
+    val displayedTrack by remember(playbackQueue, track, pagerState, lyricsReplaceCover, currentQueuePosition) {
         derivedStateOf {
-            val usePagerTrack = !showLyrics &&
+            val usePagerTrack = !lyricsReplaceCover &&
                 queueItems.isNotEmpty() &&
                 pagerState.currentPage in queueItems.indices &&
                 (pagerState.isScrollInProgress || pagerState.currentPage == currentQueuePosition)
@@ -6160,20 +6410,20 @@ private fun FullScreenPlayer(
     var suppressPagerCommitUntilMs by remember { mutableLongStateOf(0L) }
     val curQueuePosState by rememberUpdatedState(currentQueuePosition)
     val curOnSelectQueueItem by rememberUpdatedState(onSelectQueueItemPreservingPlayState)
-    val isLyricsOpenState by rememberUpdatedState(showLyrics)
+    val isLyricsOpenState by rememberUpdatedState(lyricsReplaceCover)
 
     // При переключении режима текста кратковременно подавляем обратный коммит Pager,
     // чтобы при возврате к обложкам старый settledPage не откатил трек назад.
-    LaunchedEffect(showLyrics) {
+    LaunchedEffect(lyricsReplaceCover) {
         suppressPagerCommitUntilMs = SystemClock.elapsedRealtime() + 450L
     }
 
     // Синхронизируем Pager при переключении трека кнопками, очередью, Shuffle или автопереходом
     var lastSyncedQueueRef by remember { mutableStateOf(playbackQueue) }
-    LaunchedEffect(playbackQueue, currentQueuePosition, showLyrics) {
+    LaunchedEffect(playbackQueue, currentQueuePosition, lyricsReplaceCover) {
         val queueRebuilt = lastSyncedQueueRef !== playbackQueue
         lastSyncedQueueRef = playbackQueue
-        if (showLyrics) return@LaunchedEffect
+        if (lyricsReplaceCover) return@LaunchedEffect
         if (hasQueue && currentQueuePosition in queueItems.indices) {
             val nowMs = SystemClock.elapsedRealtime()
             val isStaleBounceBack = !queueRebuilt &&
@@ -6223,7 +6473,8 @@ private fun FullScreenPlayer(
             }
     }
 
-    val allowRootCollapseDrag = coverSwipeDirection == CoverSwipeDirection.HORIZONTAL && !showLyrics && !isQueueOpen && !isMoreMenuOpen
+    val allowRootCollapseDrag = coverSwipeDirection == CoverSwipeDirection.HORIZONTAL && !lyricsReplaceCover &&
+        !(isQueueOpen && !queueInSidePanel) && !isMoreMenuOpen
     val rootGestureMod = if (allowRootCollapseDrag) collapseDragModifier else Modifier
     val headerGestureMod = if (!allowRootCollapseDrag && !isQueueOpen && !isMoreMenuOpen) collapseDragModifier else Modifier
 
@@ -6274,7 +6525,7 @@ private fun FullScreenPlayer(
                         .fillMaxSize()
                         .background(Brush.verticalGradient(listOf(topTint, midTint, botTint)))
                 )
-            } else if (controlsLayout == ControlsLayout.STELLIO && !showLyrics) {
+            } else if (controlsLayout == ControlsLayout.STELLIO && !lyricsReplaceCover) {
                 // Мягкое свечение обложки на чисто чёрной базе Stellio Player
                 Box(
                     modifier = Modifier
@@ -6293,14 +6544,9 @@ private fun FullScreenPlayer(
                 )
             }
 
-            if (isGradientCoverMode) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(heroHeight)
-                        .align(Alignment.TopCenter)
-                        .clipToBounds()
-                ) {
+            // Градиентный hero: на телефоне — во всю ширину под интерфейсом, на планшете — заполняет левую колонку
+            val gradientHero: @Composable BoxScope.(Modifier) -> Unit = { heroModifier ->
+                Box(modifier = heroModifier.clipToBounds()) {
                     QueueCoverPager(
                         pagerState = pagerState,
                         queue = playbackQueue,
@@ -6351,6 +6597,15 @@ private fun FullScreenPlayer(
                 }
             }
 
+            if (isGradientCoverMode && !useTwoPane) {
+                gradientHero(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(heroHeight)
+                        .align(Alignment.TopCenter)
+                )
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -6365,7 +6620,9 @@ private fun FullScreenPlayer(
                     MaterialTheme.colorScheme.onSurfaceVariant
                 }
 
-                if (controlsLayout == ControlsLayout.SALT_PLAYER && !showLyrics) {
+                // Шапка плеера — общая для одноколоночного и двухпанельного режимов
+                val headerContent: @Composable () -> Unit = {
+                if (controlsLayout == ControlsLayout.SALT_PLAYER && !lyricsReplaceCover) {
                     // Фирменная шапка Salt Player: название и артист сверху слева + иконка устройств вывода справа
                     Row(
                         modifier = Modifier
@@ -6405,7 +6662,7 @@ private fun FullScreenPlayer(
                             )
                         }
                     }
-                } else if (controlsLayout == ControlsLayout.AIMP && !showLyrics) {
+                } else if (controlsLayout == ControlsLayout.AIMP && !lyricsReplaceCover) {
                     // Фирменная шапка AIMP: очередь слева, контекст + счётчик 10/1107 по центру, ⋮ справа
                     Row(
                         modifier = Modifier
@@ -6451,7 +6708,7 @@ private fun FullScreenPlayer(
                             )
                         }
                     }
-                } else if ((controlsLayout == ControlsLayout.STELLIO || controlsLayout == ControlsLayout.OTO_MUSIC) && !showLyrics) {
+                } else if ((controlsLayout == ControlsLayout.STELLIO || controlsLayout == ControlsLayout.OTO_MUSIC) && !lyricsReplaceCover) {
                     // Чистый минимализм Stellio и Oto Music: сверху без лишних кнопок (свайп вниз сворачивает)
                     Box(
                         modifier = Modifier
@@ -6553,8 +6810,11 @@ private fun FullScreenPlayer(
                     }
                 }
 
-                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Crossfade(targetState = showLyrics, animationSpec = tween(360, easing = FastOutSlowInEasing), label = "CoverOrLyrics") { isLyricsMode ->
+                }
+
+                // Обложка или тексты (когда тексты заменяют обложку)
+                val coverContent: @Composable () -> Unit = {
+                    Crossfade(targetState = lyricsReplaceCover, animationSpec = tween(360, easing = FastOutSlowInEasing), label = "CoverOrLyrics") { isLyricsMode ->
                         if (isLyricsMode) {
                             Box(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 6.dp)) {
                                 LyricsPanel(track.id, lyrics, isLyricsLoading, clock.positionMs, hasLyricsFolder, handleSeekCommit, onPickLrcFile, onPickLyricsFolder, onOpenLyricsEditor)
@@ -6582,9 +6842,9 @@ private fun FullScreenPlayer(
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
 
-                Box(modifier = Modifier.fillMaxWidth().then(headerGestureMod)) {
+                // Блок управления — все 7 раскладок
+                val controlsContent: @Composable () -> Unit = {
                     when (controlsLayout) {
                         ControlsLayout.EXPRESSIVE -> ExpressiveControlsBlock(
                             track = displayedTrack,
@@ -6745,6 +7005,87 @@ private fun FullScreenPlayer(
                         )
                     }
                 }
+
+                if (!useTwoPane) {
+                    headerContent()
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { coverContent() }
+                    Spacer(Modifier.height(10.dp))
+                    Box(modifier = Modifier.fillMaxWidth().then(headerGestureMod)) { controlsContent() }
+                } else {
+                    // Двухпанельный плеер: обложка слева, управление справа; на широком экране
+                    // тексты/очередь занимают третью колонку, не перекрывая плеер
+                    val showSidePanel = lyricsInSidePanel || queueInSidePanel
+                    val coverPaneFraction = if (showSidePanel) 0.42f else 0.47f
+                    val controlsPaneFraction = if (showSidePanel) 0.33f else 0.53f
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .weight(coverPaneFraction)
+                                .fillMaxHeight()
+                        ) {
+                            // Обложка никогда не обрезается и не выталкивает кнопки за экран
+                            val coverSide = AdaptiveLayoutMath.playerCoverSideDp(maxWidth.value, maxHeight.value).dp
+                            if (isGradientCoverMode) {
+                                gradientHero(Modifier.fillMaxSize())
+                            } else {
+                                QueueCoverPager(
+                                    pagerState = pagerState,
+                                    queue = playbackQueue,
+                                    swipeDirection = coverSwipeDirection,
+                                    fallbackTrack = track,
+                                    fallbackCoverStyle = coverStyle,
+                                    isPlaying = isPlaying,
+                                    isGradientHero = false,
+                                    bgColor = bgColor,
+                                    gachaFrameId = gachaFrameId,
+                                    gachaAuraCardId = gachaAuraCardId,
+                                    maxCoverSize = coverSide,
+                                    onSingleTrackNext = onSkipNext,
+                                    onSingleTrackPrev = onSwipePrevious
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .weight(controlsPaneFraction)
+                                .fillMaxHeight()
+                        ) {
+                            headerContent()
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                // Управление отцентрировано по ширине колонки и не растягивается
+                                Box(modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()) { controlsContent() }
+                            }
+                        }
+
+                        if (showSidePanel) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f - coverPaneFraction - controlsPaneFraction)
+                                    .fillMaxHeight()
+                            ) {
+                                if (queueInSidePanel) {
+                                    PlaybackQueueOverlay(
+                                        queue = queueItems,
+                                        currentQueuePosition = currentQueuePosition,
+                                        isShuffleEnabled = isShuffleEnabled,
+                                        isWaveActive = isWaveActive,
+                                        embedded = true,
+                                        onSelectQueueItem = { mediaIdx ->
+                                            onPlayQueueItem(mediaIdx)
+                                            isQueueOpen = false
+                                        },
+                                        onDismiss = { isQueueOpen = false }
+                                    )
+                                } else {
+                                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                        LyricsPanel(track.id, lyrics, isLyricsLoading, clock.positionMs, hasLyricsFolder, handleSeekCommit, onPickLrcFile, onPickLyricsFolder, onOpenLyricsEditor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Живой эффект частиц из Гачи (сакура, звёздная пыль, снег, ноты, цифровой дождь)
@@ -6836,7 +7177,7 @@ private fun FullScreenPlayer(
             }
 
             AnimatedVisibility(
-                visible = isQueueOpen,
+                visible = isQueueOpen && !queueInSidePanel,
                 enter = fadeIn(tween(180)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it },
                 exit = fadeOut(tween(160)) + slideOutVertically(tween(220, easing = FastOutSlowInEasing)) { it }
             ) {
@@ -6868,6 +7209,8 @@ private fun QueueCoverPager(
     bgColor: Color,
     gachaFrameId: String? = null,
     gachaAuraCardId: String? = null,
+    // Жёсткое ограничение размера обложки (двухпанельный плеер); по умолчанию не ограничивает
+    maxCoverSize: Dp = Dp.Infinity,
     onSingleTrackNext: () -> Unit,
     onSingleTrackPrev: () -> Unit
 ) {
@@ -6882,7 +7225,8 @@ private fun QueueCoverPager(
     BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         val availableCoverSize = minOf(
             (maxWidth - 20.dp).coerceAtLeast(120.dp),
-            (maxHeight - 8.dp).coerceAtLeast(120.dp)
+            (maxHeight - 8.dp).coerceAtLeast(120.dp),
+            maxCoverSize.coerceAtLeast(120.dp)
         )
 
         if (items.size > 1) {
@@ -7478,6 +7822,8 @@ private fun PlaybackQueueOverlay(
     currentQueuePosition: Int,
     isShuffleEnabled: Boolean,
     isWaveActive: Boolean,
+    // true — панель встроена в колонку плеера (планшет), без scrim и жеста закрытия
+    embedded: Boolean = false,
     onSelectQueueItem: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -7489,26 +7835,30 @@ private fun PlaybackQueueOverlay(
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.56f))
-            .clickable(onClick = onDismiss),
+        modifier = if (embedded) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.56f))
+                .clickable(onClick = onDismiss)
+        },
         contentAlignment = Alignment.BottomCenter
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.76f)
+                .then(if (embedded) Modifier.fillMaxSize() else Modifier.widthIn(max = LocalAdaptiveLayout.current.sheetMaxWidth).fillMaxWidth().fillMaxHeight(0.76f))
                 .clickable(enabled = false) { },
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            shape = if (embedded) RoundedCornerShape(18.dp) else RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .navigationBarsPadding()
+                // Встроенной колонке нижний отступ даёт сам плеер
             ) {
+                if (!embedded) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -7533,6 +7883,7 @@ private fun PlaybackQueueOverlay(
                             .clip(RoundedCornerShape(50))
                             .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f))
                     )
+                }
                 }
 
                 Row(
@@ -7721,8 +8072,10 @@ private fun PlayerMoreOptionsOverlay(
             .clickable(onClick = onDismiss),
         contentAlignment = Alignment.BottomCenter
     ) {
+        // На планшете лист не растягивается на весь экран, а центрируется
         Surface(
             modifier = Modifier
+                .widthIn(max = LocalAdaptiveLayout.current.sheetMaxWidth)
                 .fillMaxWidth()
                 .clickable(enabled = false) { },
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -9520,7 +9873,7 @@ private fun AlbumCover(
     }
     Box(modifier = modifier.clip(RoundedCornerShape(cornerRadius)).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
         Image(
-            painter = painterResource(R.drawable.art_cover_vinyl_placeholder),
+            painter = painterResource(SharedR.drawable.art_cover_vinyl_placeholder),
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
@@ -9541,19 +9894,19 @@ private enum class AppLauncherIcon(
         aliasClassName = "com.myplayer.app.LauncherDefault",
         title = "Стандартная",
         subtitle = "Классическая иконка Baka Backer",
-        mipmapRes = R.mipmap.ic_launcher
+        mipmapRes = SharedR.mipmap.ic_launcher
     ),
     DJ_TETO(
         aliasClassName = "com.myplayer.app.LauncherDjTeto",
         title = "DJ Тето",
         subtitle = "Это она создатель хайпа!",
-        mipmapRes = R.mipmap.ic_launcher_dj_teto
+        mipmapRes = SharedR.mipmap.ic_launcher_dj_teto
     ),
     CHIBI_TETO(
         aliasClassName = "com.myplayer.app.LauncherChibiTeto",
         title = "Чиби-Тето",
         subtitle = "",
-        mipmapRes = R.mipmap.ic_launcher_chibi_teto
+        mipmapRes = SharedR.mipmap.ic_launcher_chibi_teto
     )
 }
 

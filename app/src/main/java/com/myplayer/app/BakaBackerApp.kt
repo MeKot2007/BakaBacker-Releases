@@ -13,6 +13,8 @@ class BakaBackerApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // Общий код обращается к платформе только через мост — он должен стоять раньше всех
+        AppPlatform.bridge = AndroidPlatformBridge(this)
         MessengerNotificationManager.ensureInitialized(this)
         GlobalLeaderboardManager.ensureLoaded(this)
         if (GlobalLeaderboardManager.authState.isLoggedIn) {
