@@ -3,6 +3,7 @@ package android.app
 import android.content.Intent
 import com.myplayer.app.compat.AndroidCompatEnv
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -25,6 +26,9 @@ class AlarmManagerTest {
     private var offset = 0L
 
     private val sent = CopyOnWriteArrayList<String>()
+
+    /** Момент доставки по «стенным часам» — для проверки «не раньше назначенного срока». */
+    private val deliveredWall = CopyOnWriteArrayList<Long>()
     private val created = CopyOnWriteArrayList<PendingIntent>()
 
     private fun now(): Long = 1_000_000L + (System.nanoTime() - started) / 1_000_000L + offset
@@ -36,7 +40,11 @@ class AlarmManagerTest {
         offset = 0L
         AlarmManager.clock = { now() }
         AlarmManager.recheckMs = 40L
-        AndroidCompatEnv.pendingIntentHandler = { intent -> sent += intent.action.orEmpty(); true }
+        AndroidCompatEnv.pendingIntentHandler = { intent ->
+            deliveredWall += now()
+            sent += intent.action.orEmpty()
+            true
+        }
     }
 
     @AfterTest
@@ -71,11 +79,13 @@ class AlarmManagerTest {
 
     @Test
     fun `alarm waits for its wall-clock time`() {
-        manager.setExact(AlarmManager.RTC_WAKEUP, now() + 400L, operation(2))
-        // несколько сверок прошли — срабатывания быть не должно
-        Thread.sleep(200)
-        assertTrue(sent.isEmpty(), "до назначенного времени будильник не звонит")
+        val trigger = now() + 400L
+        manager.setExact(AlarmManager.RTC_WAKEUP, trigger, operation(2))
         assertTrue(awaitSent(1), "в назначенное время будильник звонит")
+        // сверяется момент доставки, а не «тишина после паузы»: на медленной машине ожидание 200 мс
+        // легко превращается в 400, и «ещё не звонил» ломается, хотя будильник исправен
+        assertTrue(deliveredWall.single() >= trigger, "до назначенного времени будильник не звонит")
+        assertEquals(listOf("test.alarm.2"), sent.toList())
     }
 
     @Test
@@ -138,13 +148,24 @@ class AlarmManagerTest {
 
     @Test
     fun `repeating alarm keeps its period and skips the missed ones`() {
+        // часы заморожены и двигаются только руками проверки: результат не зависит от того,
+        // насколько медленная машина и когда поток проверки заметил доставку
+        val wall = AtomicLong(1_000_000L)
+        AlarmManager.clock = { wall.get() }
         val alarm = operation(8)
-        manager.setRepeating(AlarmManager.RTC_WAKEUP, now() + 40L, 200L, alarm)
+        manager.setRepeating(AlarmManager.RTC_WAKEUP, wall.get() + 40L, 200L, alarm)
+        wall.getAndAdd(40L)
         assertTrue(awaitSent(1), "первое срабатывание")
         // система спала пять периодов
-        offset += 1_000L
-        assertTrue(awaitSent(2), "следующее срабатывание — через период, а не пять раз подряд")
-        Thread.sleep(100)
+        wall.getAndAdd(1_000L)
+        assertTrue(awaitSent(2), "после пробуждения будильник звонит при первой же сверке")
+        // часы снова стоят: следующий звонок — только через период. Навёрстывание пяти пропущенных
+        // произошло бы сразу, здесь и сейчас
+        Thread.sleep(300)
         assertEquals(2, sent.size, "пропущенные периоды не навёрстываются")
+        wall.getAndAdd(200L)
+        assertTrue(awaitSent(3), "следующий звонок — ровно через период")
+        Thread.sleep(150)
+        assertEquals(3, sent.size, "за один период — один звонок")
     }
 }
