@@ -4,6 +4,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -174,7 +175,10 @@ class DBusTest {
     fun `only unix socket addresses are supported`() {
         assertEquals("/run/user/1000/bus", DBusConnection.socketPath("unix:path=/run/user/1000/bus"))
         assertEquals("/tmp/x y/bus", DBusConnection.socketPath("unix:path=/tmp/x%20y/bus,guid=abc"))
-        assertEquals("/run/user/1000/pulse/native", DBusConnection.socketPath("unix:runtimedir=pulse/native"))
+        // runtimedir отсчитывается от каталога среды выполнения текущего пользователя (на другой машине другой uid)
+        val runtime = System.getenv("XDG_RUNTIME_DIR")
+        org.junit.Assume.assumeTrue("адрес с runtimedir требует XDG_RUNTIME_DIR", runtime != null)
+        assertEquals(Path.of(runtime, "pulse/native").toString(), DBusConnection.socketPath("unix:runtimedir=pulse/native"))
         assertNull(DBusConnection.socketPath("unix:abstract=/tmp/dbus-abc,guid=1"), "абстрактный сокет Java не открывает")
         assertNull(DBusConnection.socketPath("tcp:host=localhost,port=0"))
         assertNull(DBusConnection.open("tcp:host=localhost,port=0"))

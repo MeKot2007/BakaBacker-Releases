@@ -4,6 +4,7 @@ package com.myplayer.app
 
 import android.content.Uris
 import android.net.Uri
+import java.io.File
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.draganddrop.DragData
 import kotlin.test.Test
@@ -25,7 +26,9 @@ class DropTargetTest {
         val uris = droppedUris(FilesDrag(listOf("/music/a.mp3", "/music/текст.lrc", "")))
         // пустые имена пропускаются
         assertEquals(2, uris.size)
-        assertEquals(listOf("/music/a.mp3", "/music/текст.lrc"), uris.map { Uris.toFileOrNull(it)?.absolutePath })
+        // относительное имя превращается в абсолютный путь по правилам текущей системы
+        val expected = listOf(File("/music/a.mp3").absolutePath, File("/music/текст.lrc").absolutePath)
+        assertEquals(expected, uris.map { Uris.toFileOrNull(it)?.absolutePath })
     }
 
     @Test

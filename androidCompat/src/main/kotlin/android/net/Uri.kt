@@ -1,5 +1,7 @@
 package android.net
 
+import java.io.File
+
 /**
  * Desktop-реализация android.net.Uri: иерархический URI с теми же правилами разбора, кодирования и
  * сравнения, что и на Android (equals/hashCode — по строковому представлению).
@@ -106,7 +108,13 @@ class Uri private constructor(
         return if (at >= 0) a.substring(0, at) to a.substring(at + 1) else null to a
     }
 
-    @get:JvmName("path") val path: String? get() = parsed.path?.decoded
+    /**
+     * Путь файла в виде, пригодном для java.io.File: как и на Android, `Uri.fromFile(f).path`
+     * совпадает с абсолютным путём файла. На Windows URI хранит путь со слэшами и с ведущим «/»
+     * перед буквой диска (`file:///D:/Music/a.mp3` — иначе буква диска попадает в authority),
+     * а здесь он возвращается как `D:\Music\a.mp3`.
+     */
+    @get:JvmName("path") val path: String? get() = parsed.path?.decoded?.let { if (scheme == "file") nativeFilePath(it) else it }
     fun getPath(): String? = path
     fun getEncodedPath(): String? = parsed.path?.raw
     @get:JvmName("query") val query: String? get() = parsed.query?.decoded
@@ -212,8 +220,8 @@ class Uri private constructor(
         fun scheme(scheme: String?): Builder = apply { this.scheme = scheme }
         fun authority(authority: String?): Builder = apply { encodedAuthority = authority?.let { UriCodec.encode(it, AUTHORITY_ALLOW) } }
         fun encodedAuthority(authority: String?): Builder = apply { encodedAuthority = authority }
-        fun path(path: String?): Builder = apply { encodedPath = path?.let { UriCodec.encode(it, "/") } }
-        fun encodedPath(path: String?): Builder = apply { encodedPath = path }
+        fun path(path: String?): Builder = apply { encodedPath = path?.let { UriCodec.encode(fileUriPath(it), if (IS_WINDOWS_FS) "/:" else "/") } }
+        fun encodedPath(path: String?): Builder = apply { encodedPath = path?.let { fileUriPath(it) } }
         /** Добавляет декодированный сегмент; null — no-op (как appendPath(null) на Android). */
         fun appendPath(newSegment: String?): Builder =
             if (newSegment == null) this else apply { appendEncodedPath(UriCodec.encode(newSegment, null)) }
@@ -261,8 +269,8 @@ class Uri private constructor(
         /** Разбирает строку; как и на Android, не выбрасывает исключений на «странном» вводе. */
         fun parse(uriString: String): Uri = Uri(uriString)
 
-        fun fromFile(file: java.io.File): Uri =
-            Builder().scheme("file").authority("").encodedPath(UriCodec.encode(file.absolutePath, "/")).build()
+        fun fromFile(file: File): Uri =
+            Builder().scheme("file").authority("").encodedPath(UriCodec.encode(fileUriPath(file.absolutePath), if (IS_WINDOWS_FS) "/:" else "/")).build()
 
         fun fromParts(scheme: String?, ssp: String?, fragment: String?): Uri {
             val sb = StringBuilder()
@@ -333,4 +341,32 @@ internal object UriCodec {
         }
         return String(out.toByteArray(), Charsets.UTF_8)
     }
+}
+
+/** Файловая система с разделителем «\\» и буквами дисков (Windows). */
+internal val IS_WINDOWS_FS = File.separatorChar == '\\'
+
+/** `D:/dir/file`, `/D:/dir/file` — путь с буквой диска Windows. */
+private val DRIVE_PATH = Regex("^/?[A-Za-z]:(/.*)?")
+
+/**
+ * Путь для URI: на Windows — со слэшами и с ведущим «/» перед буквой диска
+ * (`D:\Music\a.mp3` → `/D:/Music/a.mp3`); путь UNC (`\\server\share\a.mp3`) — со слэшами.
+ * На остальных системах путь не меняется.
+ */
+internal fun fileUriPath(path: String, windows: Boolean = File.separatorChar == '\\'): String {
+    if (!windows) return path
+    val p = path.replace('\\', '/')
+    return if (DRIVE_PATH.matches(p)) "/$p" else p
+}
+
+/**
+ * Обратное преобразование: путь из URI (`/D:/Music/a.mp3`) — в путь файловой системы
+ * (`D:\Music\a.mp3`). На остальных системах путь не меняется.
+ */
+internal fun nativeFilePath(path: String, windows: Boolean = File.separatorChar == '\\'): String {
+    if (!windows) return path
+    if (DRIVE_PATH.matches(path)) return path.substring(1).replace('/', '\\')
+    if (path.startsWith("//")) return "\\" + path.substring(1).replace('/', '\\')
+    return path
 }

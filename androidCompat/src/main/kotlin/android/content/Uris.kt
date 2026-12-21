@@ -11,6 +11,9 @@ object Uris {
     /** Файл, на который указывает URI (file://, путь без схемы, documents-tree), либо null. */
     fun toFileOrNull(uri: Uri?): File? {
         if (uri == null) return null
+        // путь Windows без схемы («D:\Music\a.mp3»): буква диска могла разбиться как схема «D»
+        val raw = uri.toString()
+        if (windowsDrivePath.matches(raw)) return File(raw)
         return when (uri.scheme) {
             "file" -> uri.path?.let { File(it) }
             null, "" -> uri.toString().takeIf { it.startsWith("/") || windowsDrivePath.matches(it) }?.let { File(it) }

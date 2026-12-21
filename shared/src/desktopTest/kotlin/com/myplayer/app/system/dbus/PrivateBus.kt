@@ -21,6 +21,7 @@ internal class PrivateBus : Closeable {
 
     /** Запускает демон и ждёт, пока он начнёт принимать соединения; false — запустить не удалось. */
     fun start(): Boolean {
+        org.junit.Assume.assumeTrue("шина D-Bus есть только на Linux", com.myplayer.app.compat.AndroidCompatEnv.isLinux)
         val started = try {
             ProcessBuilder("dbus-daemon", "--session", "--nofork", "--nopidfile", "--print-address=1", "--address=$address")
                 .redirectErrorStream(true).start()

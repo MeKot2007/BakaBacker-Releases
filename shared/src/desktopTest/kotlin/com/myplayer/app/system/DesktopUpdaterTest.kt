@@ -126,10 +126,12 @@ class DesktopUpdaterTest {
     @Test
     fun `appimage without a running image is launched from the download folder`() {
         val alone = packageFile("alone.AppImage")
-        assertFalse(alone.canExecute())
+        // признак исполняемости есть только на POSIX-системах
+        val executableBit = !AndroidCompatEnv.isWindows
+        if (executableBit) assertFalse(alone.canExecute())
         assertEquals(UpdateLaunch.LAUNCHED, launch(alone, pkg(alone, helloSum)))
         // скачанный файл получает право на исполнение и запускается сам
-        assertTrue(alone.canExecute())
+        if (executableBit) assertTrue(alone.canExecute())
         assertEquals(listOf(listOf(alone.absolutePath)), launched)
         assertEquals(1, exited)
     }

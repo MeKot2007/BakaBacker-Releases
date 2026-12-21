@@ -73,10 +73,15 @@ internal class FakeAudioOutputBridge(
                 Thread.sleep(1)
                 continue
             }
-            Thread.sleep((period * 1000.0 / rate / timeScale).toLong().coerceAtLeast(1))
+            val periodMs = period * 1000.0 / rate / timeScale
+            val started = System.nanoTime()
+            Thread.sleep(periodMs.toLong().coerceAtLeast(1))
+            // опоздание (таймер Windows спит не короче ~15 мс, нагруженная машина) не должно
+            // замедлять устройство: пропущенные периоды догоняются одним шагом
+            val periods = ((System.nanoTime() - started) / 1_000_000.0 / periodMs).toInt().coerceAtLeast(1)
             synchronized(lock) {
                 if (running && written > played) {
-                    played = minOf(written, played + period)
+                    played = minOf(written, played + period * periods)
                     (lock as Object).notifyAll()
                 }
             }
