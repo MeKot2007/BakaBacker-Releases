@@ -227,10 +227,18 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
         val library = libraryFile()
         library.parentFile?.mkdirs()
         val includes = listOf("-I${javaHome.get()}/include", "-I${javaHome.get()}/include/${if (isWindows) "win32" else "linux"}")
+        // промежуточные файлы компилятора — вне каталога ресурсов, иначе они уедут в приложение
+        val intermediates = File(
+            File(project.layout.buildDirectory.asFile.get(), "native-audio-intermediates"), library.parentFile?.name ?: ""
+        )
+        intermediates.mkdirs()
         val candidates: List<List<String>> = if (isWindows) {
             listOf(
-                listOf("cl", "/nologo", "/LD", "/O2", "/EHsc", "/utf-8", *includes.toTypedArray(), source.absolutePath,
-                    "/link", "/OUT:${library.absolutePath}", "ole32.lib", "user32.lib", "advapi32.lib"),
+                // /MT: среда выполнения C++ вшита в библиотеку, распространяемый пакет Visual C++ не нужен
+                listOf("cl", "/nologo", "/LD", "/O2", "/EHsc", "/utf-8", "/MT", *includes.toTypedArray(),
+                    "/Fo${File(intermediates, "baka_audio.obj").absolutePath}", source.absolutePath,
+                    "/link", "/OUT:${library.absolutePath}", "/IMPLIB:${File(intermediates, "baka_audio.lib").absolutePath}",
+                    "ole32.lib", "user32.lib", "advapi32.lib"),
                 listOf("clang++", "--target=x86_64-w64-mingw32", "-std=c++17", "-shared", "-O2", *includes.toTypedArray(),
                     source.absolutePath, "-o", library.absolutePath, "-lole32", "-luser32", "-ladvapi32",
                     "-static-libstdc++", "-static-libgcc")

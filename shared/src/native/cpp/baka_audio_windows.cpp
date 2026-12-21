@@ -7,11 +7,12 @@
  * ресемплинга (bit-perfect, «WASAPI Exclusive»).
  *
  * Сборка (MSVC, задача buildNativeAudioBridge в shared/build.gradle.kts):
- *   cl /LD /O2 /EHsc /utf-8 /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" baka_audio_windows.cpp
+ *   cl /LD /O2 /EHsc /utf-8 /MT /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" baka_audio_windows.cpp
  *      /link ole32.lib user32.lib advapi32.lib
  * Минимум Windows 10 (AUTOCONVERTPCM / SRC_DEFAULT_QUALITY). Идентификаторы интерфейсов
- * и ключей свойств определены здесь вручную: заголовки их только объявляют, поэтому сборка
- * не зависит ни от initguid.h, ни от uuid.lib (одинаково для MSVC и mingw-w64).
+ * и ключей свойств определены здесь вручную под собственными именами (стандартные уже заняты
+ * заголовками SDK), поэтому сборка не зависит ни от initguid.h, ни от uuid.lib
+ * (одинаково для MSVC и mingw-w64).
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -57,17 +58,22 @@ constexpr DWORD WRITE_WAIT_TIMEOUT_MS = 2000;
 constexpr GUID SUBTYPE_PCM = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 constexpr GUID SUBTYPE_IEEE_FLOAT = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-// Идентификаторы COM-интерфейсов WASAPI: в заголовках объявлены extern, здесь определены.
-EXTERN_C const CLSID CLSID_MMDeviceEnumerator = {
+// Идентификаторы COM-интерфейсов WASAPI. Под стандартными именами (CLSID_MMDeviceEnumerator
+// и т. п.) их уже объявляют заголовки SDK — свои определения конфликтовали бы с ними.
+constexpr CLSID CLSID_BAKA_MMDEVICE_ENUMERATOR = {
     0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
-EXTERN_C const IID IID_IMMDeviceEnumerator = {
+constexpr IID IID_BAKA_IMMDEVICE_ENUMERATOR = {
     0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
-EXTERN_C const IID IID_IAudioClient = {
+constexpr IID IID_BAKA_AUDIOCLIENT = {
     0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
-EXTERN_C const IID IID_IAudioRenderClient = {
+constexpr IID IID_BAKA_AUDIORENDERCLIENT = {
     0xf294acfc, 0x3146, 0x4483, {0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2}};
-EXTERN_C const IID IID_IPropertyStore = {
-    0x886d8eeb, 0x8cf2, 0x4446, {0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}};
+
+// AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: в старых заголовках mingw-w64 может отсутствовать
+#ifndef AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+#define AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED ((HRESULT)0x88900019L)
+#endif
+constexpr HRESULT HR_BUFFER_SIZE_NOT_ALIGNED = AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED;
 
 // Ключи свойств устройства (functiondiscoverykeys_devpkey.h)
 constexpr PROPERTYKEY PKEY_DEVICE_FRIENDLY_NAME = {
@@ -157,7 +163,7 @@ void makeWaveFormat(WAVEFORMATEXTENSIBLE* wfx, int rate, int channels, int forma
 }
 
 std::wstring toLower(std::wstring text) {
-    for (wchar_t& c : text) c = (wchar_t) towlower(c);
+    if (!text.empty()) CharLowerBuffW(&text[0], (DWORD) text.size());
     return text;
 }
 
@@ -256,10 +262,10 @@ void releaseStream(Stream* stream) {
     }
 }
 
-/** Кадры, которые устройство примет прямо сейчас (в exclusive — один период за событие). */
+/** Кадры, которые устройство примет прямо сейчас (в exclusive — один целый пакет за событие). */
 HRESULT writableFrames(Stream* stream, UINT32* frames) {
     if (stream->exclusive) {
-        *frames = stream->periodFrames;
+        *frames = stream->bufferFrames;
         return S_OK;
     }
     UINT32 padding = 0;
@@ -267,6 +273,41 @@ HRESULT writableFrames(Stream* stream, UINT32* frames) {
     if (FAILED(hr)) return hr;
     *frames = stream->bufferFrames > padding ? stream->bufferFrames - padding : 0;
     return S_OK;
+}
+
+/**
+ * Пишет один пакет: сколько устройство примет, но не больше [frames] кадров из [bytes].
+ * В [done] добавляет число записанных кадров; false — ошибка (текст в [error]).
+ */
+bool writePacket(Stream* stream, const jbyte* bytes, jint offset, UINT32 frames, UINT32* done,
+                  std::string* error) {
+    UINT32 available = 0;
+    HRESULT hr = writableFrames(stream, &available);
+    if (FAILED(hr)) {
+        *error = lastErrorText("Ошибка записи в устройство вывода", hr);
+        return false;
+    }
+    if (available == 0) return true;
+    const UINT32 chunk = available < frames ? available : frames;
+    // в эксклюзивном буфере пакет обязан быть целым: недостающее до периода добивается тишиной
+    const UINT32 packet = stream->exclusive ? available : chunk;
+    BYTE* buffer = nullptr;
+    hr = stream->render->GetBuffer(packet, &buffer);
+    if (FAILED(hr) || !buffer) {
+        *error = lastErrorText("Не удалось получить буфер устройства", hr);
+        return false;
+    }
+    const size_t count = (size_t) chunk * (size_t) stream->frameBytes;
+    memcpy(buffer, bytes + offset, count);
+    if (packet > chunk) memset(buffer + count, 0, (size_t) (packet - chunk) * (size_t) stream->frameBytes);
+    hr = stream->render->ReleaseBuffer(packet, 0);
+    if (FAILED(hr)) {
+        *error = lastErrorText("Ошибка записи в устройство вывода", hr);
+        return false;
+    }
+    *done += chunk;
+    if (stream->exclusive) stream->bufferedPeriods++;
+    return true;
 }
 
 /** Строковое свойство устройства (имя, перечислитель шины). */
@@ -371,7 +412,7 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nListDevices(JNIEnv* env, jobject)
     jclass stringClass = env->FindClass("java/lang/String");
 
     IMMDeviceEnumerator* enumerator = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator,
+    HRESULT hr = CoCreateInstance(CLSID_BAKA_MMDEVICE_ENUMERATOR, nullptr, CLSCTX_ALL, IID_BAKA_IMMDEVICE_ENUMERATOR,
                                   reinterpret_cast<void**>(&enumerator));
     if (FAILED(hr) || !enumerator) {
         setError(lastErrorText("Не удалось создать перечислитель аудиоустройств", hr));
@@ -416,7 +457,7 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nListDevices(JNIEnv* env, jobject)
         int flags = 0;
         unsigned int minRate = 0, maxRate = 0, minChannels = 1, maxChannels = 2;
         IAudioClient* client = nullptr;
-        if (SUCCEEDED(device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr,
+        if (SUCCEEDED(device->Activate(IID_BAKA_AUDIOCLIENT, CLSCTX_ALL, nullptr,
                                        reinterpret_cast<void**>(&client))) && client) {
             probeCapabilities(client, &flags, &minRate, &maxRate, &minChannels, &maxChannels);
             client->Release();
@@ -451,7 +492,7 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nOpen(JNIEnv* env, jobject, jstrin
     if (idLength > 0) env->GetStringRegion(deviceId, 0, idLength, reinterpret_cast<jchar*>(&id[0]));
 
     IMMDeviceEnumerator* enumerator = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator,
+    HRESULT hr = CoCreateInstance(CLSID_BAKA_MMDEVICE_ENUMERATOR, nullptr, CLSCTX_ALL, IID_BAKA_IMMDEVICE_ENUMERATOR,
                                   reinterpret_cast<void**>(&enumerator));
     if (FAILED(hr) || !enumerator) {
         setError(lastErrorText("Не удалось создать перечислитель аудиоустройств", hr));
@@ -474,40 +515,43 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nOpen(JNIEnv* env, jobject, jstrin
     stream->exclusive = direct == JNI_TRUE;
 
     WAVEFORMATEXTENSIBLE wfx;
-    makeWaveFormat(&wfx, (int) stream->rate, stream->channels, stream->format);
+    // в общем режиме поток к формату системного микшера приводит сама Windows; 24 бита идут
+    // как полный 32-битный отсчёт (данные те же, а преобразователю не нужны «недействующие» биты)
+    const int wireFormat = (stream->exclusive || format != FORMAT_S24) ? format : FORMAT_S32;
+    makeWaveFormat(&wfx, (int) stream->rate, stream->channels, wireFormat);
     UINT32 requestedFrames = bufferFrames > 0 ? (UINT32) bufferFrames : 960;
-    const UINT32 requestedPeriod = periodFrames > 0 ? (UINT32) periodFrames : 480;
+    UINT32 packetFrames = periodFrames > 0 ? (UINT32) periodFrames : 480;
     DWORD streamFlags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     // общий режим: поток приводит к формату системного микшера сама Windows
     if (!stream->exclusive) streamFlags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-    // В эксклюзивном режиме размер буфера обязан быть выровнен под период устройства:
-    // при AUDCLNT_ERR_BUFFER_SIZE_NOT_ALIGNED инициализация повторяется с выровненным размером.
+    // В общем режиме расписание задаёт движок Windows, и периодичность обязана быть нулевой.
+    // Эксклюзивный событийный буфер — «пинг-понг» из двух равных пакетов, и периодичность обязана
+    // равняться длительности буфера; если она не кратна периоду устройства, Initialize отвечает
+    // AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, и поток открывается заново с выровненным размером пакета.
     for (int attempt = 0; attempt < 2; attempt++) {
-        const REFERENCE_TIME bufferDuration =
-            (REFERENCE_TIME)((double) requestedFrames * 10000000.0 / (double) stream->rate);
-        const REFERENCE_TIME periodicity =
-            (REFERENCE_TIME)((double) requestedPeriod * 10000000.0 / (double) stream->rate);
-        hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&stream->client));
+        const UINT32 framesWanted = stream->exclusive ? packetFrames : requestedFrames;
+        const REFERENCE_TIME duration =
+            (REFERENCE_TIME)((double) framesWanted * 10000000.0 / (double) stream->rate + 0.5);
+        const REFERENCE_TIME periodicity = stream->exclusive ? duration : 0;
+        hr = device->Activate(IID_BAKA_AUDIOCLIENT, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&stream->client));
         if (SUCCEEDED(hr) && stream->client) {
             hr = stream->client->Initialize(
                 stream->exclusive ? AUDCLNT_SHAREMODE_EXCLUSIVE : AUDCLNT_SHAREMODE_SHARED, streamFlags,
-                bufferDuration, periodicity, &wfx.Format, nullptr);
+                duration, periodicity, &wfx.Format, nullptr);
         } else {
             stream->client = nullptr;
         }
-        if (hr != AUDCLNT_ERR_BUFFER_SIZE_NOT_ALIGNED || attempt == 1) break;
+        if (hr != HR_BUFFER_SIZE_NOT_ALIGNED || attempt == 1) break;
         UINT32 alignedFrames = 0;
-        if (SUCCEEDED(stream->client->GetBufferSize(&alignedFrames)) && alignedFrames > 0) {
-            requestedFrames = alignedFrames;
-            requestedPeriod = alignedFrames / 2;
-        }
+        if (FAILED(stream->client->GetBufferSize(&alignedFrames)) || alignedFrames == 0) break;
+        packetFrames = alignedFrames;
         stream->client->Release();
         stream->client = nullptr;
     }
     device->Release();
     if (FAILED(hr) || !stream->client) {
-        stream->client = nullptr;
+        releaseStream(stream);
         delete stream;
         setError(lastErrorText("Устройство не поддерживает запрошенный формат", hr));
         return 0;
@@ -519,14 +563,14 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nOpen(JNIEnv* env, jobject, jstrin
         setError("Не удалось определить размер буфера устройства");
         return 0;
     }
-    // событийный эксклюзивный буфер — «пинг-понг» из двух периодов
-    stream->periodFrames = stream->exclusive ? stream->bufferFrames / 2 : requestedPeriod;
+    // событийный эксклюзивный буфер — «пинг-понг» из двух равных пакетов: за одно событие пишется один целиком
+    stream->periodFrames = stream->exclusive ? stream->bufferFrames : packetFrames;
     if (stream->periodFrames == 0) stream->periodFrames = 1;
 
     stream->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     hr = stream->event ? stream->client->SetEventHandle(stream->event) : E_FAIL;
     if (SUCCEEDED(hr)) {
-        hr = stream->client->GetService(IID_IAudioRenderClient, reinterpret_cast<void**>(&stream->render));
+        hr = stream->client->GetService(IID_BAKA_AUDIORENDERCLIENT, reinterpret_cast<void**>(&stream->render));
     }
     if (FAILED(hr) || !stream->render) {
         releaseStream(stream);
@@ -551,48 +595,50 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nWrite(JNIEnv* env, jobject, jlong
     if (frameBytes <= 0 || length <= 0 || length % frameBytes != 0) return -1;
     const UINT32 frames = (UINT32) (length / frameBytes);
 
+    if (!stream->client || !stream->render) {
+        setError("Устройство вывода не открыто");
+        return -1;
+    }
+
     jbyte* bytes = env->GetByteArrayElements(data, nullptr);
     if (!bytes) return -1;
     std::string error;
     UINT32 done = 0;
-    bool ok = startStream(stream, &error);
+    bool ok = true;
+    // эксклюзивный событийный буфер («пинг-понг»): первая половина заполняется до запуска потока
+    if (stream->exclusive && !stream->running) {
+        ok = writePacket(stream, bytes, offset, frames, &done, &error);
+    }
+    if (ok) ok = startStream(stream, &error);
+    // второй пакет устройство отдаёт только после события
+    if (ok && stream->exclusive) stream->waitForEvent = true;
     while (ok && done < frames) {
         if (stream->waitForEvent) {
             const DWORD wait = WaitForSingleObject(stream->event, WRITE_WAIT_TIMEOUT_MS);
             if (wait != WAIT_OBJECT_0) {
                 error = "Устройство вывода не отвечает";
+                ok = false;
                 break;
             }
             stream->waitForEvent = false;
             stream->periodStartQpc = queryCounter();
-            // в эксклюзивном буфере событие означает: один период прозвучал
+            // в эксклюзивном буфере событие означает: один пакет прозвучал
             if (stream->exclusive && stream->bufferedPeriods > 0) stream->bufferedPeriods--;
         }
         UINT32 available = 0;
-        HRESULT hr = writableFrames(stream, &available);
+        const HRESULT hr = writableFrames(stream, &available);
         if (FAILED(hr)) {
             error = lastErrorText("Ошибка записи в устройство вывода", hr);
+            ok = false;
             break;
         }
         if (available == 0) {
+            // движок ещё не освободил место: следующая попытка — после события
             stream->waitForEvent = true;
             continue;
         }
-        const UINT32 chunk = available < frames - done ? available : frames - done;
-        BYTE* buffer = nullptr;
-        hr = stream->render->GetBuffer(chunk, &buffer);
-        if (FAILED(hr) || !buffer) {
-            error = lastErrorText("Не удалось получить буфер устройства", hr);
-            break;
-        }
-        memcpy(buffer, bytes + offset + (size_t) done * frameBytes, (size_t) chunk * frameBytes);
-        hr = stream->render->ReleaseBuffer(chunk, 0);
-        if (FAILED(hr)) {
-            error = lastErrorText("Ошибка записи в устройство вывода", hr);
-            break;
-        }
-        done += chunk;
-        if (stream->exclusive) stream->bufferedPeriods++;
+        ok = writePacket(
+            stream, bytes, offset + (jint) ((size_t) done * (size_t) frameBytes), frames - done, &done, &error);
         // следующая порция пишется только после события: движок освобождает буфер периодами
         stream->waitForEvent = true;
         break;
@@ -658,7 +704,8 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nPause(JNIEnv*, jobject, jlong han
     std::lock_guard<std::mutex> lock(stream->mutex);
     if (drain == JNI_TRUE && stream->running) {
         if (stream->exclusive) {
-            Sleep((DWORD)((double) stream->bufferFrames * 1000.0 / (double) stream->rate) + 1);
+            const UINT32 periods = stream->bufferedPeriods > 0 ? stream->bufferedPeriods : 1;
+            Sleep((DWORD)((double) (periods * stream->periodFrames) * 1000.0 / (double) stream->rate) + 1);
         } else {
             UINT32 padding = 1;
             for (int i = 0; i < 300 && padding > 0; i++) {
