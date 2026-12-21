@@ -101,10 +101,10 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # appimagetool (его скачивает Compose) на Ubuntu 24.04 хочет libfuse2
-      - name: AppImage runtime dependency
+      # нативному аудиомосту нужны заголовки ALSA, а appimagetool для .AppImage на Ubuntu 24.04 — libfuse2
+      - name: Linux packaging dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && (sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev && (sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2)
 
       # нативному аудиомосту нужен компилятор C++: на Windows это MSVC из среды разработчика
       - name: MSVC developer environment

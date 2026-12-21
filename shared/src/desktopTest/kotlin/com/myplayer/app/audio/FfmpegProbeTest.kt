@@ -131,4 +131,38 @@ class FfmpegProbeTest {
         assertFailsWith<IOException> { FfmpegProbe.read(media(garbage)) }
         assertNull(FfmpegProbe.readPicture(media(garbage)))
     }
+
+    @Test
+    fun `probing releases the source`() {
+        // на Windows открытый файл нельзя удалить или переименовать: дескриптор обязан закрываться
+        // сразу после чтения сведений, а не когда сборщик мусора доберётся до объекта
+        val withPicture = TestMedia.wavWithChunks(chirpWav(1, 8_000), "id3 " to id3v23(mapOf("TIT2" to "С обложкой"), PNG))
+        val probed = CloseRecordingInput(withPicture)
+        assertEquals("С обложкой", FfmpegProbe.read(probed).tag("title"))
+        assertTrue(probed.closed, "после чтения сведений")
+
+        val pictured = CloseRecordingInput(withPicture)
+        assertTrue(PNG.contentEquals(FfmpegProbe.readPicture(pictured)))
+        assertTrue(pictured.closed, "после чтения обложки")
+
+        val bare = CloseRecordingInput(chirpWav(1, 8_000))
+        assertNull(FfmpegProbe.readPicture(bare))
+        assertTrue(bare.closed, "без обложки")
+
+        // декодер не создался — источник всё равно закрыт
+        val damaged = CloseRecordingInput(ByteArray(64 * 1024) { (it * 31).toByte() })
+        assertFailsWith<IOException> { FfmpegDecoder.open(damaged) }
+        assertTrue(damaged.closed, "после неудачного открытия")
+    }
+}
+
+/** Источник в памяти, который помнит, закрыт ли он. */
+private class CloseRecordingInput(bytes: ByteArray) : MediaInput by MemoryMediaInput(bytes) {
+    @Volatile
+    var closed = false
+        private set
+
+    override fun close() {
+        closed = true
+    }
 }

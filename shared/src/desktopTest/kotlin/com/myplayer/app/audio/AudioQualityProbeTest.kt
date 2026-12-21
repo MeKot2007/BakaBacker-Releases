@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 class AudioQualityProbeTest {
     private fun probe(name: String): String? {
         val file = File(javaClass.classLoader!!.getResource("audio/$name")!!.toURI())
-        return AudioQualityProbe.label(Uri.parse("file://${file.path}"), file, name.substringAfterLast('.'))
+        return AudioQualityProbe.label(Uri.fromFile(file), file, name.substringAfterLast('.'))
     }
 
     @Test

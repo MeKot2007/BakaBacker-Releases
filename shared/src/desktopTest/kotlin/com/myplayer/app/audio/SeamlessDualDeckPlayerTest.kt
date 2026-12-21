@@ -355,19 +355,24 @@ class SeamlessDualDeckPlayerTest {
 
     @Test
     fun `slow source goes BUFFERING and resumes when rebuffered`() {
-        val harness = PlayerTestHarness()
+        // запас вперёд невелик: устройству не нужно съедать пять секунд, чтобы догнать декодер
+        val harness = PlayerTestHarness(tuning = EngineTuning(forwardBufferMs = 500))
         try {
-            // окно медленного чтения длиннее запаса вперёд: устройство точно обгонит декодер
-            harness.slowWindow = 200_000..600_000
-            val wav = chirpWav(20, RATE)
+            // при открытии FFmpeg читает около пяти секунд звука, поэтому медленным источник
+            // становится дальше; читает он медленнее реального времени и до конца файла — устройство
+            // обгоняет декодер при любой своей скорости быстрее ~1,2×
+            harness.slowWindow = 600_000..Int.MAX_VALUE
+            harness.slowDelayMs = 150
+            val wav = chirpWav(8, RATE)
             harness.library["mem://slow"] = wav
             harness.player.setMediaItems(listOf(TransportItem(mediaId = "slow", uri = Uri.parse("mem://slow"))), 0, 0L)
             harness.player.prepare()
             harness.player.play()
             assertTrue(await { harness.player.playbackState == READY }, "не готов")
-            assertTrue(await { harness.recorder.states.count { it == BUFFERING } >= 2 }, "недогрузка не замечена: ${harness.recorder.states}")
+            assertTrue(await(20_000) { harness.recorder.states.count { it == BUFFERING } >= 2 },
+                "недогрузка не замечена: ${harness.recorder.states}; устройством отдано ${harness.bridge.writtenFrames()} кадров")
             assertTrue(await { harness.player.playbackState == READY && harness.player.isPlaying }, "не возобновился после недогрузки")
-            assertTrue(await { harness.player.playbackState == ENDED }, "не дошёл до конца")
+            assertTrue(await(20_000) { harness.player.playbackState == ENDED }, "не дошёл до конца")
             assertTrue(harness.recorder.errors.isEmpty())
         } finally {
             harness.release()

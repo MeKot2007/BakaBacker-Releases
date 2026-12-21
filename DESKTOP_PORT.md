@@ -91,8 +91,8 @@ FUSE 2, иначе — ключ `--appimage-extract-and-run`.
 
 | Набор | Тестов | Падений |
 |---|---|---|
-| `:shared:desktopTest` (60 классов) | 398 | 0 |
-| `:androidCompat:test` (16 классов) | 87 | 0 |
+| `:shared:desktopTest` (60 классов) | 401 | 0 |
+| `:androidCompat:test` (17 классов) | 93 | 0 |
 | `:shared:testAndroidHostTest` (15 классов) | 100 | 0 |
 | `:app:testDebugUnitTest` | 13 | 2 — известные, те же, что в исходной Android-версии |
 

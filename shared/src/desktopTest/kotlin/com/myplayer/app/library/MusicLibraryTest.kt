@@ -58,6 +58,15 @@ class MusicLibraryTest {
         return file
     }
 
+    /** На Windows файл мгновение после закрытия может держать антивирус — удаление повторяется. */
+    private fun delete(file: File): Boolean {
+        repeat(50) {
+            if (file.delete() && !file.exists()) return true
+            Thread.sleep(20)
+        }
+        return false
+    }
+
     /** WAV на 6 секунд (8000 Гц) с тегами ID3v2 и необязательной обложкой. */
     private fun taggedWav(title: String, artist: String, album: String, picture: ByteArray? = null): ByteArray =
         TestMedia.wavWithChunks(
@@ -138,7 +147,7 @@ class MusicLibraryTest {
         assertNull(library.albumArt(bareAlbum))
 
         // альбом исчез из библиотеки — кэш обложки удалён
-        file.delete()
+        assertTrue(delete(file), "прочитанный файл должен удаляться сразу, а не после сборки мусора")
         library.tracks()
         assertFalse(art.exists())
     }
@@ -157,7 +166,7 @@ class MusicLibraryTest {
         assertEquals("Версия 2", library.tracks().first { it.filePath == file.absolutePath }.title)
         assertEquals(2, library.tracks().size)
 
-        other.delete()
+        assertTrue(delete(other), "прочитанный файл должен удаляться сразу, а не после сборки мусора")
         assertEquals(listOf(file.absolutePath), library.tracks().map { it.filePath })
     }
 

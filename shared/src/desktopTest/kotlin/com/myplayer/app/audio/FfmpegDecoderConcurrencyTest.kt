@@ -9,11 +9,26 @@ import kotlin.test.assertTrue
 
 /**
  * Много декодеров сразу: 21 звук игры грузится пулом потоков, пока играют деки плеера.
- * Когда читателей через колбэки больше восьми, JavaCPP изредка собирает для свежего колбэка
- * нерабочий трамплин, и FFmpeg не открывает источник («Invalid data found») — поэтому число
- * одновременно открытых декодеров со своим вводом-выводом ограничено в FfmpegDecoder.
+ * Колбэки ввода-вывода — объекты JavaCPP, а у него на каждый класс колбэка всего десять «мест»,
+ * и занимаются они без синхронизации: одиннадцатый живой колбэк получает пустой указатель,
+ * а два потока могут попасть в одно место. Поэтому в FfmpegDecoder число одновременно открытых
+ * декодеров со своим вводом-выводом ограничено, колбэки создаются по одному, а колбэк, которого
+ * FFmpeg так и не получил, пересоздаётся.
  */
 class FfmpegDecoderConcurrencyTest {
+    @Test
+    fun `a callback FFmpeg never got is replaced and the source still opens`() {
+        // так выглядит колбэк, которому JavaCPP не дал места: FFmpeg читает, а до источника не доходит
+        val bytes = TestMedia.wavWithChunks(chirpWav(1, 8_000), "id3 " to TestMedia.id3v23(mapOf("TIT2" to "Потерянный"), null))
+        val expected = decodeAll(bytes)
+        FfmpegDecoder.stillbornReadCallback = true
+        try {
+            assertEquals(expected, decodeAll(bytes))
+        } finally {
+            FfmpegDecoder.stillbornReadCallback = false
+        }
+    }
+
     @Test
     fun `twenty three sounds decode at once without a single failure`() {
         val sounds = (1..SOUNDS).map { TestMedia.wavWithChunks(chirpWav(1, 8_000), "id3 " to TestMedia.id3v23(mapOf("TIT2" to "Звук $it"), null)) }

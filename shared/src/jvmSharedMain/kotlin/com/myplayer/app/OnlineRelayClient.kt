@@ -211,6 +211,8 @@ class OnlineRelayClient(
     @Volatile private var socket: Socket? = null
     @Volatile private var outputStream: OutputStream? = null
     @Volatile private var closed = false
+    /** Сокет, который закрывает close(): читающий поток его не трогает, чтобы кадр «leave» ушёл. */
+    @Volatile private var closingSocket: Socket? = null
     @Volatile private var connected = false
     private var readerThread: Thread? = null
 
@@ -263,7 +265,8 @@ class OnlineRelayClient(
             val wasIntentional = closed
             connected = false
             closed = true
-            runCatching { socket?.close() }
+            // сокет, разобранный close(), закрывает его поток: он ещё пишет кадр «leave»
+            if (socket !== closingSocket) runCatching { socket?.close() }
             socket = null
             outputStream = null
             runCatching { sendExecutor.shutdownNow() }
@@ -486,8 +489,13 @@ class OnlineRelayClient(
     }
 
     private fun sendRawFrame(opcode: Int, payload: ByteArray) {
+        val out = outputStream ?: return
+        writeFrame(out, opcode, payload)
+    }
+
+    /** Кадр WebSocket в заданный поток; клиентские кадры маскируются. */
+    private fun writeFrame(out: OutputStream, opcode: Int, payload: ByteArray) {
         synchronized(writeLock) {
-            val out = outputStream ?: return
             val len = payload.size
             val header = ByteArrayOutputStream(14)
             header.write(0x80 or (opcode and 0x0F))
@@ -582,14 +590,16 @@ class OnlineRelayClient(
         if (closed) return
         val prevOut = outputStream
         val prevSock = socket
+        closingSocket = prevSock
         closed = true
         connected = false
         val closer = Thread({
             if (sendLeave && prevOut != null) {
                 runCatching {
                     val bytes = JSONObject().put("t", "leave").toString().toByteArray(Charsets.UTF_8)
-                    sendRawFrame(0x1, bytes)
-                    sendRawFrame(0x8, ByteArray(0))
+                    // в захваченный поток: читающий поток соединение уже разбирает
+                    writeFrame(prevOut, 0x1, bytes)
+                    writeFrame(prevOut, 0x8, ByteArray(0))
                 }
             }
             runCatching { prevSock?.close() }

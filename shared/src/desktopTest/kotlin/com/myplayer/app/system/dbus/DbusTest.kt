@@ -40,6 +40,7 @@ class DBusTest {
 
     /** Частный демон шины с отдельным сокетом. */
     private fun privateBus(): Boolean {
+        org.junit.Assume.assumeTrue("шина D-Bus есть только на Linux", com.myplayer.app.compat.AndroidCompatEnv.isLinux)
         val started = try {
             ProcessBuilder("dbus-daemon", "--session", "--nofork", "--nopidfile", "--print-address=1", "--address=$address")
                 .redirectErrorStream(true).start()

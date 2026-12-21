@@ -158,7 +158,8 @@ internal class TestRecorder : PlayerTransport.Listener {
 internal class PlayerTestHarness(
     timeScale: Double = 10.0,
     devices: List<NativeAudioDevice> = listOf(FakeAudioOutputBridge.defaultDevice()),
-    profile: OutputProfile = OutputProfile.DEFAULT
+    profile: OutputProfile = OutputProfile.DEFAULT,
+    tuning: EngineTuning = EngineTuning()
 ) {
     companion object {
         const val RATE = 44_100
@@ -169,6 +170,8 @@ internal class PlayerTestHarness(
     val recorder = TestRecorder()
     val player: SeamlessDualDeckPlayer
     var slowWindow: IntRange? = null
+    /** Задержка чтения куска медленного источника, мс. */
+    var slowDelayMs = 40L
 
     /** Сколько раз источники открывались заново (повторное использование декодера не считает). */
     val opens = AtomicInteger()
@@ -183,13 +186,14 @@ internal class PlayerTestHarness(
                 val bytes = library[uri.toString()] ?: throw IOException("Нет источника $uri")
                 val window = slowWindow
                 if (window != null) {
-                    SlowMediaInput(bytes, 8192, 40, window)
+                    SlowMediaInput(bytes, 8192, slowDelayMs, window)
                 } else {
                     opens.incrementAndGet()
                     FileLikeMemoryInput(bytes).also { inputs += it }
                 }
             },
             Executor { it.run() },
+            tuning = tuning,
             profile = profile
         )
         player.addListener(recorder)
