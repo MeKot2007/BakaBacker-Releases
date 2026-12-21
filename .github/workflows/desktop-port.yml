@@ -78,9 +78,6 @@ jobs:
     name: ${{ matrix.name }} · package
     needs: tests
     runs-on: ${{ matrix.os }}
-    # Нативный аудиомост на Windows ещё не собирался ни разу: упаковка должна показать результат,
-    # а не блокировать остальные отчёты. Как только Windows-сборка станет зелёной, строку снимаем.
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:

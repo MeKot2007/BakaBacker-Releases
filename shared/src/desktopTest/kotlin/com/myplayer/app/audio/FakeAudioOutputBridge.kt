@@ -53,6 +53,10 @@ internal class FakeAudioOutputBridge(
         private set
     var closeCount = 0
         private set
+
+    /** Кадров было принято потоком в момент его закрытия — здесь новый поток продолжает сигнал. */
+    var closedFrames = 0L
+        private set
     var pauseCount = 0
         private set
     var flushCount = 0
@@ -204,6 +208,7 @@ internal class FakeAudioOutputBridge(
     override fun close(handle: Long) {
         synchronized(lock) {
             closeCount++
+            closedFrames = written
             open = false
             running = false
             (lock as Object).notifyAll()

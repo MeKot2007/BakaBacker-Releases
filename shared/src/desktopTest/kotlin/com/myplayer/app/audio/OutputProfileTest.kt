@@ -270,7 +270,6 @@ class OutputProfileTest {
             fun expected(frame: Int) = PcmChunks.readShortLE(source, 44 + frame * 2) / 32768.0
             val mark = harness.recorder.states.size
             val seams = harness.recorder.discontinuities.size
-            val submitted = harness.bridge.writtenFrames()
             harness.player.applyProfile(profile(system, OutputFormat.INTEGER))
             assertTrue(
                 awaitPlayer { harness.bridge.lastFormat == PcmSampleFormat.S16 && harness.bridge.writtenFrames() > 4000L },
@@ -280,16 +279,19 @@ class OutputProfileTest {
             assertTrue(harness.player.isPlaying, "после смены формата не играет")
             assertFalse(harness.recorder.statesAfter(mark).any { it == PlayerTransport.STATE_BUFFERING || it == PlayerTransport.STATE_IDLE })
             assertEquals(seams, harness.recorder.discontinuities.size)
-            // новый поток продолжает тот же сигнал бит в бит с места, где закрылся прежний
+            // новый поток продолжает тот же сигнал бит в бит с кадра, на котором закрылся прежний.
+            // Считчик прежнего потока нельзя прочитать заранее: пока идёт проверка, поток дописывает
+            val submitted = harness.bridge.closedFrames
+            assertTrue(submitted > 0L, "прежний поток не был закрыт")
             var start = -1
-            for (candidate in (submitted - 882).toInt() until (submitted + 882).toInt()) {
+            for (candidate in (submitted - 441).toInt() until (submitted + 441).toInt()) {
                 if ((0 until 400).all { harness.bridge.captured(it.toLong()) == expected(candidate + it) }) {
                     start = candidate
                     break
                 }
             }
             assertTrue(start >= 0, "продолжение сигнала не найдено около кадра $submitted")
-            assertTrue(kotlin.math.abs(start - submitted) <= 441, "разрыв: продолжение с кадра $start после $submitted")
+            assertEquals(submitted, start.toLong(), "разрыв: продолжение с кадра $start после $submitted")
             for (frame in 0 until 3000 step 3) {
                 assertEquals(expected(start + frame), harness.bridge.captured(frame.toLong()), "кадр $frame")
             }
