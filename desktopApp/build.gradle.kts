@@ -46,9 +46,17 @@ compose.desktop {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb, TargetFormat.AppImage, TargetFormat.Dmg)
             packageName = "BakaBacker"
             packageVersion = "2.9.0"
-            description = "Baka Backer — быстрый локальный музыкальный плеер с 64-bit DSP и Baka Arcade"
+            // WiX кладёт строки установщика в базу MSI в системной кодовой странице машины сборки:
+            // кириллица в описании ломает сборку .msi/.exe на любой нерусской Windows (LGHT0311).
+            // Описание и копирайт для Windows — только ASCII; пакет собирается под ту систему, где идёт сборка.
+            val onWindows = System.getProperty("os.name").startsWith("Windows")
+            description = if (onWindows) {
+                "Baka Backer - fast local music player with 64-bit DSP and Baka Arcade"
+            } else {
+                "Baka Backer — быстрый локальный музыкальный плеер с 64-bit DSP и Baka Arcade"
+            }
             vendor = "Me_Kot, Fergerdeter"
-            copyright = "© Me_Kot, Fergerdeter. Тема @BakaBacker0401"
+            copyright = if (onWindows) "(c) Me_Kot, Fergerdeter. Theme @BakaBacker0401" else "© Me_Kot, Fergerdeter. Тема @BakaBacker0401"
 
             // Модули JDK для образа. По умолчанию плагин кладёт только java.desktop и его зависимости:
             // сетевому коду нужен java.net.http (загрузка обложек, источники стримингов, резолвер
