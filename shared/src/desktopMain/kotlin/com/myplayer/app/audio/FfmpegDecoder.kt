@@ -1,5 +1,6 @@
 package com.myplayer.app.audio
 
+import android.util.Log
 import org.bytedeco.ffmpeg.avcodec.AVCodecContext
 import org.bytedeco.ffmpeg.avformat.AVFormatContext
 import org.bytedeco.ffmpeg.avformat.AVIOContext
@@ -108,6 +109,26 @@ internal class FfmpegDecoder private constructor(
 
     companion object {
         private const val IO_BUFFER_SIZE = 64 * 1024
+
+        /**
+         * Одновременно открытые декодеры со своим вводом-выводом (файлы, память, сеть). Колбэки
+         * читаются через машинные трамплины JavaCPP, и когда таких читателей больше восьми, у части
+         * свежесозданных колбэков трамплин оказывается нерабочим: FFmpeg не вызывает колбэк и не
+         * открывает источник. Плееру нужно не больше трёх-четырёх декодеров; массовые загрузки
+         * (21 звук игры сразу) выстраиваются в очередь вместо сбоя.
+         */
+        private const val CUSTOM_IO_DECODERS = 6
+
+        /** Сколько ждать освобождения разрешения, прежде чем отказать в открытии. */
+        private const val CUSTOM_IO_WAIT_SECONDS = 10L
+
+        /** Сколько раз подряд можно пересоздать колбэки, пока FFmpeg их не получит. */
+        private const val AVIO_ATTEMPTS = 8
+
+        private val customIoGate = java.util.concurrent.Semaphore(CUSTOM_IO_DECODERS)
+
+        /** Предупреждение о потерянных колбэках выводится один раз за сеанс. */
+        private val lostCallbacks = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /** Флаг AVFormatContext: ввод-вывод полностью обслуживается приложением (AVFMT_FLAG_CUSTOM_IO). */
         private const val AVFMT_FLAG_CUSTOM_IO = 0x0080
@@ -241,6 +262,11 @@ internal class FfmpegDecoder private constructor(
         /** Открывает источник, который читается приложением через [MediaInput]. */
         private fun openCustom(input: MediaInput): OpenFormat {
             val inputGuard = InputGuard(input)
+            // разрешение возвращается при любой неудаче ниже; при успехе — закрытием декодера
+            if (!customIoGate.tryAcquire(CUSTOM_IO_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)) {
+                input.close()
+                throw IOException("Слишком много источников звука открывается одновременно")
+            }
             var ioBuffer: BytePointer? = null
             var avioContext: AVIOContext? = null
             var formatContext: AVFormatContext? = null
@@ -249,31 +275,57 @@ internal class FfmpegDecoder private constructor(
             var opened = false
             try {
                 val scratch = ByteArray(IO_BUFFER_SIZE)
-                val read = object : Read_packet_Pointer_BytePointer_int() {
-                    override fun call(opaque: Pointer?, buffer: BytePointer?, bufferSize: Int): Int {
-                        val count = inputGuard.read(scratch, 0, minOf(scratch.size, bufferSize))
-                        if (count <= 0) return avutil.AVERROR_EOF
-                        buffer!!.put(scratch, 0, count)
-                        return count
+                var io: AVIOContext? = null
+                var attempts = 0
+                while (true) {
+                    attempts++
+                    val read = object : Read_packet_Pointer_BytePointer_int() {
+                        override fun call(opaque: Pointer?, buffer: BytePointer?, bufferSize: Int): Int {
+                            val count = inputGuard.read(scratch, 0, minOf(scratch.size, bufferSize))
+                            if (count <= 0) return avutil.AVERROR_EOF
+                            buffer!!.put(scratch, 0, count)
+                            return count
+                        }
+                    }
+                    readCallback = read
+                    val seek = object : Seek_Pointer_long_int() {
+                        override fun call(opaque: Pointer?, offset: Long, whence: Int): Long {
+                            // FFmpeg спрашивает длину источника отдельным кодом SEEK_SIZE
+                            if (whence == avformat.AVSEEK_SIZE) return inputGuard.size()
+                            return inputGuard.seek(offset, whence)
+                        }
+                    }
+                    seekCallback = seek
+                    // буфер обязан быть выделен av_malloc: уточняя формат, FFmpeg может увеличить его
+                    // realloc'ом, и старый адрес перестанет быть действительным. Поэтому освобождается
+                    // только тот буфер, что записан в AVIOContext к моменту закрытия.
+                    val buffer = BytePointer(avutil.av_malloc(IO_BUFFER_SIZE.toLong()))
+                    ioBuffer = buffer
+                    if (buffer.isNull) throw IOException("Не удалось выделить буфер ввода")
+                    val candidate = avformat.avio_alloc_context(buffer, IO_BUFFER_SIZE, 0, null, read, null, seek)
+                    if (candidate == null || candidate.isNull) throw IOException("Не удалось создать AVIOContext")
+                    if (candidate.seekable() != 0) {
+                        io = candidate
+                        break
+                    }
+                    // FFmpeg не получил колбэки: JavaCPP изредка собирает для свежего колбэка нерабочий
+                    // трамплин (см. CUSTOM_IO_DECODERS). Тогда FFmpeg считает буфер уже заполненным
+                    // и разбирает мусор вместо файла. Признак точный: seekable ставится только при
+                    // живом колбэке поиска. На всякий случай пересоздаются и колбэки, и контекст.
+                    avformat.avio_context_free(candidate)
+                    ioBuffer = null
+                    avutil.av_free(buffer)
+                    read.deallocate()
+                    seek.deallocate()
+                    readCallback = null
+                    seekCallback = null
+                    if (attempts >= AVIO_ATTEMPTS) {
+                        throw IOException("FFmpeg не получил колбэки чтения источника (попыток: $attempts)")
                     }
                 }
-                readCallback = read
-                val seek = object : Seek_Pointer_long_int() {
-                    override fun call(opaque: Pointer?, offset: Long, whence: Int): Long {
-                        // FFmpeg спрашивает длину источника отдельным кодом SEEK_SIZE
-                        if (whence == avformat.AVSEEK_SIZE) return inputGuard.size()
-                        return inputGuard.seek(offset, whence)
-                    }
+                if (attempts > 1 && lostCallbacks.compareAndSet(false, true)) {
+                    Log.w("FfmpegDecoder", "JavaCPP собрал нерабочий колбэк ввода; колбэки пересозданы ($attempts-я попытка)")
                 }
-                seekCallback = seek
-                // буфер обязан быть выделен av_malloc: уточняя формат, FFmpeg может увеличить его
-                // realloc'ом, и старый адрес перестанет быть действительным. Поэтому освобождается
-                // только тот буфер, что записан в AVIOContext к моменту закрытия.
-                val buffer = BytePointer(avutil.av_malloc(IO_BUFFER_SIZE.toLong()))
-                ioBuffer = buffer
-                if (buffer.isNull) throw IOException("Не удалось выделить буфер ввода")
-                val io = avformat.avio_alloc_context(buffer, IO_BUFFER_SIZE, 0, null, read, null, seek)
-                if (io == null || io.isNull) throw IOException("Не удалось создать AVIOContext")
                 avioContext = io
                 val context = avformat.avformat_alloc_context()
                 if (context == null || context.isNull) throw IOException("Не удалось создать AVFormatContext")
@@ -285,8 +337,9 @@ internal class FfmpegDecoder private constructor(
                 opened = true
                 val streamInfoResult = avformat.avformat_find_stream_info(context, null as AVDictionary?)
                 if (streamInfoResult < 0) throw IOException("Не удалось прочитать сведения о потоке: ${Ffmpeg.errorText(streamInfoResult)}")
-                return OpenFormat(input, inputGuard, context, CustomIo(io, buffer, read, seek))
+                return OpenFormat(input, inputGuard, context, CustomIo(io, ioBuffer, readCallback, seekCallback))
             } catch (e: Throwable) {
+                customIoGate.release()
                 val context = formatContext
                 val io = avioContext
                 val read = readCallback
@@ -296,7 +349,10 @@ internal class FfmpegDecoder private constructor(
                     opened && context != null && io != null && read != null && seek != null && ioBuffer != null ->
                         release(context, CustomIo(io, ioBuffer, read, seek))
                     io != null && !io.isNull -> {
+                        // буфер FFmpeg мог заменить на больший: освобождается записанный в контексте
+                        val currentBuffer = io.buffer()
                         avformat.avio_context_free(io)
+                        currentBuffer?.takeIf { !it.isNull }?.let { avutil.av_free(it) }
                         read?.deallocate()
                         seek?.deallocate()
                     }
@@ -387,7 +443,10 @@ internal class FfmpegDecoder private constructor(
         private fun release(formatContext: AVFormatContext, customIo: CustomIo?) {
             // контекст формата освобождает всё, кроме собственного AVIO: он остаётся за приложением
             avformat.avformat_close_input(formatContext)
-            customIo?.let { releaseCustomIo(it) }
+            customIo?.let {
+                releaseCustomIo(it)
+                customIoGate.release()
+            }
         }
 
         private fun releaseCustomIo(customIo: CustomIo) {

@@ -357,7 +357,8 @@ private val DRIVE_PATH = Regex("^/?[A-Za-z]:(/.*)?")
 internal fun fileUriPath(path: String, windows: Boolean = File.separatorChar == '\\'): String {
     if (!windows) return path
     val p = path.replace('\\', '/')
-    return if (DRIVE_PATH.matches(p)) "/$p" else p
+    // повторное применение ничего не меняет: fromFile и encodedPath зовут её обе
+    return if (DRIVE_PATH.matches(p) && !p.startsWith("/")) "/$p" else p
 }
 
 /**

@@ -17,6 +17,8 @@ class UriWindowsPathTest {
     fun `a drive path goes into the uri with a leading slash and slashes`() {
         assertEquals("/D:/Music/a b.mp3", fileUriPath("D:\\Music\\a b.mp3", windows = true))
         assertEquals("/C:/x.mp3", fileUriPath("C:/x.mp3", windows = true))
+        // повторное применение (fromFile и encodedPath зовут её обе) ничего не меняет
+        assertEquals("/D:/Music/a b.mp3", fileUriPath(fileUriPath("D:\\Music\\a b.mp3", windows = true), windows = true))
         assertEquals("//server/share/a.mp3", fileUriPath("\\\\server\\share\\a.mp3", windows = true))
     }
 
