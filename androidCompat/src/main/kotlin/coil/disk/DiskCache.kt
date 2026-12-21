@@ -11,7 +11,8 @@ import java.security.MessageDigest
  *
  * Данные лежат отдельными файлами в [directory]; имя файла — SHA-256 ключа.
  * Запись атомарна (через временный файл), вытеснение — по времени последнего использования.
- * Кэш потокобезопасен: все операции выполняются под одной блокировкой.
+ * Метки времени записей строго растут: несколько записей за одну миллисекунду тоже получают
+ * определённый порядок вытеснения. Кэш потокобезопасен: все операции выполняются под одной блокировкой.
  */
 class DiskCache private constructor(private val directoryFile: File, private val maxSizeBytes: Long) {
 
@@ -24,6 +25,9 @@ class DiskCache private constructor(private val directoryFile: File, private val
 
     /** Суммарный вес файлов; -1 означает «ещё не посчитан» (считается лениво при первом обращении). */
     private var totalBytes = -1L
+
+    /** Метка последней записи в кэш: следующая запись получает метку строго позже (0 — пока неизвестна). */
+    private var lastStamp = 0L
 
     /** Каталог кэша. */
     val directory: File
@@ -47,7 +51,7 @@ class DiskCache private constructor(private val directoryFile: File, private val
             return null
         }
         try {
-            file.setLastModified(System.currentTimeMillis())
+            touch(file)
         } catch (t: Exception) {
             // Не смогли обновить время — не критично, файл всё равно будет вытеснен по порядку.
         }
@@ -68,7 +72,7 @@ class DiskCache private constructor(private val directoryFile: File, private val
                 temp.writeBytes(data)
                 if (target.isFile) totalBytes -= target.length()
                 Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                target.setLastModified(System.currentTimeMillis())
+                touch(target)
                 totalBytes += target.length()
                 trimLocked()
                 return true
@@ -106,7 +110,21 @@ class DiskCache private constructor(private val directoryFile: File, private val
     /** Пересчитывает суммарный вес, если он ещё неизвестен. */
     private fun recountLocked() {
         if (totalBytes >= 0L) return
-        totalBytes = directoryFile.listFiles()?.sumOf { it.length() } ?: 0L
+        val files = directoryFile.listFiles().orEmpty()
+        totalBytes = files.sumOf { it.length() }
+        // записи прошлых запусков остаются «старее» новых
+        files.maxOfOrNull { it.lastModified() }?.let { if (it > lastStamp) lastStamp = it }
+    }
+
+    /**
+     * Отмечает файл использованным сейчас. Метка не раньше системного времени и строго позже
+     * предыдущей записи, поэтому при вытеснении (сортировка по времени с точностью до миллисекунды)
+     * порядок записей за одну миллисекунду не теряется.
+     */
+    private fun touch(file: File) {
+        val now = System.currentTimeMillis()
+        lastStamp = if (now > lastStamp) now else lastStamp + 1
+        file.setLastModified(lastStamp)
     }
 
     /** Вытесняет самые старые файлы (и мусорные .tmp), пока размер превышает лимит. */

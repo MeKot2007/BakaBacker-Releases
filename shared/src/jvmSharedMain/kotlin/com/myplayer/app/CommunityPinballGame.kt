@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -24,6 +23,11 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -37,7 +41,7 @@ import kotlin.math.*
 
 private const val PIN_PREFS = "baka_comm_pinball_prefs"
 private const val PIN_RADIUS = 9f
-private enum class PinPhase { READY, RUNNING, PAUSED, OVER }
+internal enum class PinPhase { READY, RUNNING, PAUSED, OVER }
 private data class PinRail(val a: Offset, val b: Offset, val kick: Boolean = false)
 private val pinPosts = listOf(Offset(104f, 142f), Offset(226f, 142f), Offset(165f, 234f))
 private val pinRails = buildList {
@@ -66,12 +70,21 @@ private val pinRails = buildList {
 
 private fun Offset.pinDot(other: Offset) = x * other.x + y * other.y
 
-private class PinFlipper(val side: Float) {
+internal class PinFlipper(val side: Float) {
     val pivot = Offset(165f + side * 67f,519f)
     var angle = .43f
     var omega = 0f
     var pressed by mutableStateOf(false)
     var hold = 0f
+    /** Флиппер держат пальцем/мышью либо клавишей (Desktop). */
+    var pointerHeld = false
+    var keyHeld = false
+
+    fun refresh() {
+        val next = pointerHeld || keyHeld
+        if (next && !pressed) hold = .077f
+        pressed = next
+    }
     val tip get() = pivot + Offset(-side * cos(angle),sin(angle)) * 52f
 
     fun update(dt: Float) {
@@ -83,7 +96,7 @@ private class PinFlipper(val side: Float) {
     }
 }
 
-private class PinTable(best: Int) {
+internal class PinTable(best: Int) {
     var phase by mutableStateOf(PinPhase.READY)
     var score by mutableIntStateOf(0)
     var record by mutableIntStateOf(best)
@@ -106,10 +119,21 @@ private class PinTable(best: Int) {
     private var strike = false
 
     fun release() {
+        // клавиша может остаться зажатой: следующий кадр флиппера поднимет его снова
+        left.pointerHeld = false
+        right.pointerHeld = false
         left.pressed = false
         right.pressed = false
         left.hold = 0f
         right.hold = 0f
+    }
+
+    /** Фокус ушёл или экран закрылся — отпустить и клавиатурные флипперы. */
+    fun releaseKeys() {
+        left.keyHeld = false
+        right.keyHeld = false
+        left.refresh()
+        right.refresh()
     }
 
     fun pause() {
@@ -286,6 +310,12 @@ private fun pinPalette(
     return PinColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущий стол: проверке нужно заглянуть в игру снаружи. */
+internal object PinballSession {
+    @Volatile
+    var game: PinTable? = null
+}
+
 @Composable
 fun CommunityPinballScreen(
     currentTrack: AudioTrack?,
@@ -303,6 +333,12 @@ fun CommunityPinballScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(PIN_PREFS, Context.MODE_PRIVATE) }
     val game = remember { PinTable(prefs.getInt("best", 0)) }
+    // Desktop: флипперы на клавишах
+    val keyboardControl = AppPlatform.current.handlesGameKeys
+    DisposableEffect(game) {
+        PinballSession.game = game
+        onDispose { if (PinballSession.game === game) PinballSession.game = null }
+    }
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vividTheme, isGlitch) {
@@ -338,6 +374,10 @@ fun CommunityPinballScreen(
             val rawDt = (now - last) / 1_000_000_000f
             last = now
             val dt = rawDt.coerceIn(0f, .05f)
+            if (keyboardControl) {
+                game.left.refresh()
+                game.right.refresh()
+            }
             val steps = ceil(dt * 300f).toInt().coerceAtLeast(1)
             var hit = false
             for (i in 0 until steps) {
@@ -368,18 +408,68 @@ fun CommunityPinballScreen(
                         }
                         change.consume()
                     }
-                    if (l && !game.left.pressed) game.left.hold = .077f
-                    if (r && !game.right.pressed) game.right.hold = .077f
-                    game.left.pressed = l
-                    game.right.pressed = r
+                    game.left.pointerHeld = l
+                    game.right.pointerHeld = r
+                    game.left.refresh()
+                    game.right.refresh()
                 } while (l || r)
             } finally {
-                game.left.pressed = false
-                game.right.pressed = false
+                game.left.pointerHeld = false
+                game.right.pointerHeld = false
+                game.left.refresh()
+                game.right.refresh()
             }
         }
     }
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys(onReleaseAll = { game.releaseKeys() }) { event ->
+                val left = event.key == Key.ShiftLeft || event.key == Key.Z
+                val right = event.key == Key.ShiftRight || event.key == Key.M
+                when {
+                    // левый флиппер — левый Shift или Z, правый — правый Shift или M
+                    event.type == KeyEventType.KeyDown && left -> {
+                        game.left.keyHeld = true
+                        game.left.refresh()
+                        true
+                    }
+                    event.type == KeyEventType.KeyUp && left -> {
+                        game.left.keyHeld = false
+                        game.left.refresh()
+                        true
+                    }
+                    event.type == KeyEventType.KeyDown && right -> {
+                        game.right.keyHeld = true
+                        game.right.refresh()
+                        true
+                    }
+                    event.type == KeyEventType.KeyUp && right -> {
+                        game.right.keyHeld = false
+                        game.right.refresh()
+                        true
+                    }
+                    // Space запускает шар, Enter — главная кнопка
+                    event.pressed(Key.Spacebar) -> {
+                        if (game.phase == PinPhase.READY) game.launch()
+                        true
+                    }
+                    // фазу читаем у движка, а не из снимка композиции: пауза может встать и между кадрами
+                    event.pressed(Key.Enter) && game.phase != PinPhase.RUNNING -> {
+                        tap()
+                        when (game.phase) {
+                            PinPhase.READY -> game.launch()
+                            PinPhase.OVER -> game.start()
+                            PinPhase.PAUSED -> game.phase = PinPhase.RUNNING
+                            else -> Unit
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         AdaptiveGameScaffold(
             playfieldAspectRatio = 360f / 600f,
             contentPadding = PaddingValues(horizontal = 10.dp),
@@ -434,7 +524,16 @@ fun CommunityPinballScreen(
                 }
             }
         ) {
-            Column(Modifier.fillMaxSize().then(controls)) {
+            Column(Modifier.fillMaxSize().then(controls).testTag("pin-field")) {
+                if (keyboardControl) {
+                    GameKeyHints(
+                        hints = listOf("LShift/Z" to "левый", "RShift/M" to "правый", "Space" to "запуск", "Enter" to "старт"),
+                        capColor = colors.screenBg,
+                        borderColor = colors.ink.copy(alpha = .25f),
+                        textColor = colors.ink,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                    )
+                }
                 Box(Modifier.weight(1f).fillMaxWidth()
                     .chromaticSplitShape(enabled = isGlitch, shape = boardShape)
                     .clip(boardShape).border(if (colors.neon) 1.5.dp else 1.dp, colors.border, boardShape)

@@ -52,7 +52,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -62,7 +61,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.Album
@@ -139,6 +137,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -176,6 +176,9 @@ import kotlin.random.Random
 
 private const val GACHA_PREFS = "baka_backer_gacha_prefs"
 private const val KEY_GACHA_STATE_JSON = "gacha_state_v1"
+
+/** Монотонная ревизия состояния профиля (см. GachaManager.currentRevision). */
+private const val KEY_GACHA_REV = "revision_v1"
 
 const val GACHA_SINGLE_COST = 100
 const val GACHA_MULTI_COST = 900
@@ -773,6 +776,18 @@ object GachaManager {
     private var initialized = false
     private val lastRewardedTrackTimeMs = HashMap<Long, Long>(64)
 
+    /**
+     * Монотонная ревизия состояния: растёт при каждом сохранении и сеется системными часами, так
+     * что ревизии двух устройств сравнимы и при переносе файла без сервера. По ней слияние профиля
+     * (см. ProfileMerge) решает, чьи монеты, гаранты и задания новее. В облако не уходит: формат
+     * обмена с сервером прежний.
+     */
+    @Volatile
+    private var revision: Long = 0L
+
+    /** Ревизия состояния профиля; 0, пока ничего не сохранялось. */
+    fun currentRevision(): Long = revision
+
     private val _state = MutableStateFlow(GachaState())
     val state: StateFlow<GachaState> = _state.asStateFlow()
 
@@ -789,7 +804,7 @@ object GachaManager {
         }
     }
 
-    private fun normalizeDailyDate(s: GachaState): GachaState {
+    internal fun normalizeDailyDate(s: GachaState): GachaState {
         val today = todayDateKey()
         return if (s.questDate != today) {
             s.copy(
@@ -1045,15 +1060,34 @@ object GachaManager {
         }
     }
 
+    /** Состояние профиля для резервной копии: то же, что уходит в облако, плюс ревизия для слияния. */
+    internal fun exportStateForBackup(): JSONObject = stateToJson(_state.value).put("rev", revision)
+
+    /**
+     * Состояние, уже слитое из двух профилей (см. ProfileMerge): показывается и сохраняется, а в
+     * облако уходит потом одним пакетом вместе с остальным профилем. Ревизия становится не ниже
+     * [notBelow] — слитое состояние новее обоих исходных.
+     */
+    internal fun adoptMergedState(context: Context, next: GachaState, notBelow: Long = 0L) {
+        ensureInitialized(context)
+        synchronized(lock) {
+            revision = maxOf(revision, notBelow)
+            val normalized = normalizeDailyDate(next)
+            _state.value = normalized
+            saveToPrefs(context, normalized, notifyCloud = false)
+        }
+    }
+
     private fun loadFromPrefs(context: Context): GachaState {
-        val raw = context.getSharedPreferences(GACHA_PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_GACHA_STATE_JSON, null) ?: return GachaState(questDate = todayDateKey())
+        val prefs = context.getSharedPreferences(GACHA_PREFS, Context.MODE_PRIVATE)
+        revision = prefs.getLong(KEY_GACHA_REV, 0L)
+        val raw = prefs.getString(KEY_GACHA_STATE_JSON, null) ?: return GachaState(questDate = todayDateKey())
         return runCatching {
             parseStateFromJson(JSONObject(raw))
         }.getOrDefault(GachaState(questDate = todayDateKey()))
     }
 
-    private fun parseStateFromJson(o: JSONObject): GachaState {
+    internal fun parseStateFromJson(o: JSONObject): GachaState {
         val owned = HashSet<String>()
         o.optJSONArray("owned")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -1136,10 +1170,12 @@ object GachaManager {
 
     private fun saveToPrefs(context: Context, s: GachaState, notifyCloud: Boolean = true) {
         runCatching {
+            revision = maxOf(revision + 1L, System.currentTimeMillis())
             val o = stateToJson(s)
             context.getSharedPreferences(GACHA_PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_GACHA_STATE_JSON, o.toString())
+                .putLong(KEY_GACHA_REV, revision)
                 .apply()
             if (notifyCloud) {
                 AccountCloudSyncManager.markDirtyAndScheduleSync(context)
@@ -3468,6 +3504,30 @@ private fun GachaCardInspectDialog(
                         }
                         .clip(cardShape)
                         .background(Color(0xFF06060A))
+                        // мышь и стилус: карточка наклоняется за курсором относительно своего центра,
+                        // а когда он уходит — возвращается в покой без блика; касание по-прежнему вращает перетаскиванием
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val position = event.changes.firstOrNull()?.position
+                                    if (event.type == PointerEventType.Exit || position == null) {
+                                        targetTiltX = 0f
+                                        targetTiltY = 0f
+                                        continue
+                                    }
+                                    // нажатая кнопка — перетаскивание, им ведёт detectDragGestures ниже;
+                                    // касание без наведения карточку не наклоняет
+                                    if (event.type != PointerEventType.Enter && event.type != PointerEventType.Move) continue
+                                    if (event.changes.any { it.pressed }) continue
+                                    val width = size.width
+                                    val height = size.height
+                                    if (width <= 0 || height <= 0) continue
+                                    targetTiltX = ((position.x / width - 0.5f) * 2f).coerceIn(-1f, 1f)
+                                    targetTiltY = ((position.y / height - 0.5f) * 2f).coerceIn(-1f, 1f)
+                                }
+                            }
+                        }
                         .pointerInput(Unit) {
                             detectDragGestures(
                                 onDragStart = { isDraggingCard = true },

@@ -14,7 +14,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -71,6 +70,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -85,7 +85,7 @@ import kotlin.random.Random
 
 private const val MINESWEEPER_PREFS = "baka_backer_minesweeper_prefs"
 
-private enum class MinesweeperDifficulty(
+internal enum class MinesweeperDifficulty(
     val title: String,
     val cols: Int,
     val rows: Int,
@@ -96,14 +96,14 @@ private enum class MinesweeperDifficulty(
     HARD("Сложный", 12, 16, 42)
 }
 
-private enum class MinesweeperStatus {
+internal enum class MinesweeperStatus {
     READY,
     PLAYING,
     WON,
     LOST
 }
 
-private data class MineCell(
+internal data class MineCell(
     val row: Int,
     val col: Int,
     val isMine: Boolean = false,
@@ -113,7 +113,7 @@ private data class MineCell(
     val adjacentMines: Int = 0
 )
 
-private data class MineExplosionParticle(
+internal data class MineExplosionParticle(
     val angleRad: Float,
     val speedCells: Float,
     val sizeDp: Float,
@@ -121,14 +121,14 @@ private data class MineExplosionParticle(
     val isSpark: Boolean
 )
 
-private data class MineExplosionEvent(
+internal data class MineExplosionEvent(
     val id: Int,
     val row: Int,
     val col: Int,
     val particles: List<MineExplosionParticle>
 )
 
-private object MinesweeperSession {
+internal object MinesweeperSession {
     private var engine: MinesweeperEngine? = null
 
     fun getOrCreate(context: Context): MinesweeperEngine {
@@ -136,7 +136,7 @@ private object MinesweeperSession {
     }
 }
 
-private class MinesweeperEngine(context: Context) {
+internal class MinesweeperEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(MINESWEEPER_PREFS, Context.MODE_PRIVATE)
 
     var difficulty by mutableStateOf(loadSavedDifficulty())
@@ -990,6 +990,9 @@ private fun MinesweeperBoard(
                                             shape = RoundedCornerShape(cellCorner)
                                         )
                                     )
+                                    // аккорд мышью: средняя кнопка или левая вместе с правой на открытой цифре
+                                    .testTag("mine-$r-$c")
+                                    .mouseChord(enabled = cell.isRevealed) { onLongPressCell(r, c) }
                                     .combinedClickable(
                                         onClick = { onTapCell(r, c) },
                                         onLongClick = { onLongPressCell(r, c) }

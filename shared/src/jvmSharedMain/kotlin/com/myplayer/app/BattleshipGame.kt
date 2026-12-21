@@ -96,6 +96,10 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -171,7 +175,7 @@ enum class BsShotOutcome {
     WIN
 }
 
-private data class BsShotAnimation(
+internal data class BsShotAnimation(
     val id: Int,
     val pos: BsPos,
     val isHit: Boolean,
@@ -180,7 +184,7 @@ private data class BsShotAnimation(
     val haloCells: List<BsPos> = emptyList()
 )
 
-private data class BsShipRotateAnim(
+internal data class BsShipRotateAnim(
     val id: Int,
     val shipId: Int,
     val fromRow: Int,
@@ -191,12 +195,12 @@ private data class BsShipRotateAnim(
     val toHorizontal: Boolean
 )
 
-private data class BsShipShakeAnim(
+internal data class BsShipShakeAnim(
     val id: Int,
     val shipId: Int
 )
 
-private data class BsDragPreview(
+internal data class BsDragPreview(
     val row: Int,
     val col: Int,
     val length: Int,
@@ -204,7 +208,7 @@ private data class BsDragPreview(
     val isValid: Boolean
 )
 
-private data class BsActiveDrag(
+internal data class BsActiveDrag(
     val shipId: Int?,
     val length: Int,
     val horizontal: Boolean,
@@ -512,7 +516,7 @@ object BattleshipBotAi {
     }
 }
 
-private object BattleshipSession {
+internal object BattleshipSession {
     private var engine: BattleshipEngine? = null
 
     fun getOrCreate(context: Context): BattleshipEngine {
@@ -520,7 +524,7 @@ private object BattleshipSession {
     }
 }
 
-private class BattleshipEngine(context: Context) {
+internal class BattleshipEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(BATTLESHIP_PREFS, Context.MODE_PRIVATE)
 
     var mode by mutableStateOf(BattleshipMode.VS_BOT)
@@ -757,6 +761,15 @@ private class BattleshipEngine(context: Context) {
             boardVersion++
             return true
         }
+    }
+
+    /** Правый клик по кораблю (Desktop): повернуть его на месте, даже если он не был выбран. */
+    fun rotateShipAt(row: Int, col: Int): Boolean {
+        if (phase != BsPhase.SETUP || myReady) return false
+        val ship = myShips.firstOrNull { BsPos(row, col) in it.cells() } ?: return false
+        selectedShipId = ship.id
+        selectedDockLength = null
+        return toggleOrRotatePlacement()
     }
 
     fun focusShip(shipId: Int) {
@@ -1299,6 +1312,7 @@ fun BattleshipScreen(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val engine = remember { BattleshipSession.getOrCreate(context) }
+    val keyboardControl = AppPlatform.current.handlesGameKeys
     val btManager = remember { BluetoothDuelManager(context.applicationContext, BtGameType.BATTLESHIP) }
 
     var showResignDialog by remember { mutableStateOf(false) }
@@ -1511,7 +1525,22 @@ fun BattleshipScreen(
             .fillMaxSize()
             .onGloballyPositioned { rootOriginInRoot = it.positionInRoot() }
     ) {
-    Surface(modifier = Modifier.fillMaxSize(), color = palette.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            // R поворачивает выбранный корабль или ориентацию следующего; остальные клавиши проходят дальше
+            .gameShortcuts(enabled = keyboardControl && engine.phase == BsPhase.SETUP && !engine.myReady) { event ->
+                if (event.pressed(Key.R)) {
+                    if (engine.toggleOrRotatePlacement()) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        color = palette.screenBg
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1787,8 +1816,18 @@ fun BattleshipScreen(
                             shakeAnimProgress = shakeAnimProgress.value,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .testTag("bs-grid")
                                 .onGloballyPositioned { setupGridRectInRoot = it.boundsInRoot() },
                             enableShipDrag = !engine.myReady,
+                            onCellRightClick = if (keyboardControl) {
+                                { row, col ->
+                                    if (engine.rotateShipAt(row, col)) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                            } else {
+                                null
+                            },
                             hiddenShipId = activeDrag?.shipId,
                             dragPreview = activeDrag?.preview,
                             onBoardDragStart = { ship, grabIdx, localOffset ->
@@ -2623,6 +2662,7 @@ private fun BattleshipFleetSummaryBar(
 }
 
 @Composable
+@OptIn(ExperimentalComposeUiApi::class)
 private fun BattleshipGridCanvas(
     ships: List<BsShip>,
     marks: Array<Array<BsCellMark>>,
@@ -2636,6 +2676,8 @@ private fun BattleshipGridCanvas(
     palette: BattleshipThemePalette,
     boardVersion: Int,
     onCellTap: (Int, Int) -> Unit,
+    /** Правая кнопка над клеткой (Desktop): поворот корабля при расстановке. */
+    onCellRightClick: ((Int, Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
     enableShipDrag: Boolean = false,
     hiddenShipId: Int? = null,
@@ -2650,6 +2692,7 @@ private fun BattleshipGridCanvas(
     onBoardDragCancel: (() -> Unit)? = null
 ) {
     val latestOnCellTap by rememberUpdatedState(onCellTap)
+    val latestOnCellRightClick by rememberUpdatedState(onCellRightClick)
     val latestShips by rememberUpdatedState(ships)
     val latestOnDragStart by rememberUpdatedState(onBoardDragStart)
     val latestOnDragMove by rememberUpdatedState(onBoardDragMove)
@@ -2664,7 +2707,20 @@ private fun BattleshipGridCanvas(
             .pointerInput(isEnemyBoard, enableShipDrag) {
                 if (enableShipDrag) {
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
+                        // первое событие жеста смотрим сами: правая кнопка над кораблём поворачивает его
+                        val press = awaitPointerEvent()
+                        val down = press.changes.firstOrNull() ?: return@awaitEachGesture
+                        if (!down.pressed) return@awaitEachGesture
+                        if (latestOnCellRightClick != null && press.gameButton() == GameMouseButton.SECONDARY) {
+                            val margin = size.width / 11f
+                            val cellPx = (size.width - margin) / BS_SIZE.toFloat()
+                            if (down.position.x >= margin && down.position.y >= margin && cellPx > 0f) {
+                                val col = ((down.position.x - margin) / cellPx).toInt().coerceIn(0, BS_SIZE - 1)
+                                val row = ((down.position.y - margin) / cellPx).toInt().coerceIn(0, BS_SIZE - 1)
+                                latestOnCellRightClick?.invoke(row, col)
+                            }
+                            return@awaitEachGesture
+                        }
                         val margin = size.width / 11f
                         val cellPx = (size.width - margin) / BS_SIZE.toFloat()
                         val startPos = down.position

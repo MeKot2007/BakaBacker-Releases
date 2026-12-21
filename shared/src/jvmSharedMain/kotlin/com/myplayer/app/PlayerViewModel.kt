@@ -2083,6 +2083,12 @@ class PlayerViewModel : ViewModel() {
         }
     }
 
+    /** Перемотка на [deltaMs] относительно текущей позиции (клавиши ←/→). */
+    fun seekBy(deltaMs: Long) {
+        val c = transport ?: return
+        seekTo((c.currentPosition + deltaMs).coerceAtLeast(0L))
+    }
+
     fun importLyricsFile(uri: Uri) {
         val track = _uiState.value.currentTrack ?: return
         viewModelScope.launch {
@@ -2092,6 +2098,23 @@ class PlayerViewModel : ViewModel() {
                 _uiState.update { it.copy(lyrics = LrcParser.parse(content, "Импортированный .lrc")) }
             }
         }
+    }
+
+    /** Адреса извне (перетаскивание, команда системы «открыть адрес»): файлы и папки — с метаданными, играются как очередь. */
+    fun playExternalUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        _uiState.update { it.copy(isWaveActive = false) }
+        val tracks = AppPlatform.current.externalTracks(appContext, uris)
+        if (tracks.isEmpty()) return
+        transport?.let { startPlayback(it, tracks, 0, null, keepWaveActive = false) }
+            ?: run { pendingPlayback = Triple(tracks, 0, null) }
+    }
+
+    /** .lrc-файлы, перетащенные на окно: текст подставляется к текущему треку. */
+    fun importLyricsFiles(uris: List<Uri>) {
+        if (_uiState.value.currentTrack == null) return
+        uris.filter { it.toString().substringAfterLast('/').endsWith(".lrc", ignoreCase = true) }
+            .forEach { importLyricsFile(it) }
     }
 
     fun setLyricsFolder(treeUri: Uri) {

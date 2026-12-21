@@ -5,8 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -23,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -100,13 +97,8 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 // ==================== Модели Spotify ====================
 
@@ -194,24 +186,6 @@ private object SpotifyAuthStore {
     private const val KEY_ACTIVE_SIGNED_IN = "sp_active_signed_in"
     private const val KEYSTORE_ALIAS = "BakaBackerSpotifyAuthKey"
 
-    private fun getOrCreateKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
-        if (existing != null) return@runCatching existing
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        gen.generateKey()
-    }.getOrNull()
-
     private fun saveSecret(
         editor: android.content.SharedPreferences.Editor,
         value: String,
@@ -219,15 +193,7 @@ private object SpotifyAuthStore {
         ivKey: String,
         plainKey: String
     ) {
-        val key = getOrCreateKey()
-        val encrypted = if (key != null) {
-            runCatching {
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, key)
-                val ct = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-                Base64.encodeToString(ct, Base64.NO_WRAP) to Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-            }.getOrNull()
-        } else null
+        val encrypted = ServiceSecretBox.seal(KEYSTORE_ALIAS, value.toByteArray(Charsets.UTF_8))
 
         if (encrypted != null) {
             editor.putString(encKey, encrypted.first).putString(ivKey, encrypted.second).remove(plainKey)
@@ -246,13 +212,7 @@ private object SpotifyAuthStore {
         val enc = prefs.getString(encKey, null)
         val ivStr = prefs.getString(ivKey, null)
         if (!enc.isNullOrBlank() && !ivStr.isNullOrBlank()) {
-            val decrypted = runCatching {
-                val key = getOrCreateKey() ?: return@runCatching null
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                val iv = Base64.decode(ivStr, Base64.NO_WRAP)
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-                String(cipher.doFinal(Base64.decode(enc, Base64.NO_WRAP)), Charsets.UTF_8)
-            }.getOrNull()
+            val decrypted = ServiceSecretBox.unseal(KEYSTORE_ALIAS, enc, ivStr)?.toString(Charsets.UTF_8)
             if (!decrypted.isNullOrBlank()) return decrypted
         }
         val fallback = prefs.getString(plainKey, null)

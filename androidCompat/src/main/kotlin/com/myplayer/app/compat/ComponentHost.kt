@@ -9,11 +9,19 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.DesktopResources
 import android.util.Log
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ProvidedValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposeWindow
+import androidx.compose.ui.focus.FocusRequester
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -22,10 +30,12 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import java.awt.Dimension
+import java.awt.Frame
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import javax.swing.SwingUtilities
 import javax.swing.WindowConstants
 
 /**
@@ -41,6 +51,10 @@ internal object ComponentHost {
 
     /** Размер окна Activity по умолчанию: «телефонный» экран в масштабе рабочего стола. */
     private val ACTIVITY_WINDOW_SIZE = Dimension(480, 860)
+
+    /** Минимальный размер окна активити: интерфейс рассчитан на экран не уже телефона. */
+    private const val MINIMUM_WINDOW_WIDTH = 480
+    private const val MINIMUM_WINDOW_HEIGHT = 480
 
     /** Класс, названный в intent.component (explicit intent). */
     fun resolveClass(intent: Intent?): Class<*>? {
@@ -203,31 +217,108 @@ internal object ComponentHost {
             }
     }
 
+    /** Параметры окна Activity; отдельно от показа, чтобы проверить их без настоящего окна. */
+    internal class WindowSpec(val width: Int, val height: Int, val fullScreen: Boolean, val alwaysOnTop: Boolean)
+
+    /** Размер и поведение окна, которые Activity запросила своими desktopWindow*-свойствами. */
+    internal fun windowSpec(activity: Activity): WindowSpec {
+        val fullScreen = activity.desktopWindowFullScreen
+        return WindowSpec(
+            width = activity.desktopWindowWidth.takeIf { it > 0 } ?: ACTIVITY_WINDOW_SIZE.width,
+            height = activity.desktopWindowHeight.takeIf { it > 0 } ?: ACTIVITY_WINDOW_SIZE.height,
+            fullScreen = fullScreen,
+            alwaysOnTop = fullScreen || activity.desktopWindowAlwaysOnTop
+        )
+    }
+
     /**
      * Показывает окно Activity (вызывается из setContent в onCreate); должна выполняться в UI-потоке.
      * Если приложение подключило AndroidCompatEnv.activityHost, окно показывает оно, иначе — ComposeWindow.
+     * Полноэкранное окно (звонящий будильник) открывается без рамки поверх остальных окон и просит фокус.
      */
+    @OptIn(ExperimentalComposeUiApi::class)
     fun showWindow(activity: Activity, content: @Composable () -> Unit) {
         val running = synchronized(activities) { activities.values.firstOrNull { it.activity === activity } }
-        val provided: @Composable () -> Unit = { provideOwners(activity, content) }
         val custom = AndroidCompatEnv.activityHost
         if (custom != null) {
-            custom(activity, provided)
+            // окно показывает не хост: о фокусе поля ввода горячим клавишам сообщает окружение
+            custom(activity) {
+                provideOwners(
+                    activity, content,
+                    textInputFocused = { AndroidCompatEnv.focusedTextInput?.invoke() == true },
+                    sceneHasFocus = { AndroidCompatEnv.sceneHasFocus?.invoke() }
+                )
+            }
             return
         }
+        val spec = windowSpec(activity)
         val window = running?.window ?: ComposeWindow().also { newWindow -> running?.window = newWindow }
         window.title = AndroidCompatEnv.appName
-        window.defaultCloseOperation = WindowConstants.DISPOSE_ON_CLOSE
-        window.size = ACTIVITY_WINDOW_SIZE
+        // закрытие обрабатывается здесь: по крестику окно либо скрывается в трей, либо Activity завершается
+        window.defaultCloseOperation = WindowConstants.DO_NOTHING_ON_CLOSE
+        // активити может задать свой размер окна (главный экран — широкое окно, остальные — «экран»)
+        window.size = Dimension(spec.width, spec.height)
+        window.minimumSize = Dimension(minOf(MINIMUM_WINDOW_WIDTH, spec.width), minOf(MINIMUM_WINDOW_HEIGHT, spec.height))
+        activity.desktopWindowIconResource.takeIf { it > 0 }?.let { resourceId ->
+            DesktopResources.windowIcon(resourceId)?.let { window.iconImage = it }
+        }
+        val screen = if (spec.fullScreen) {
+            window.graphicsConfiguration.device.defaultConfiguration.bounds
+        } else {
+            null
+        }
+        if (spec.fullScreen) window.isUndecorated = true
+        if (spec.alwaysOnTop) runCatching { window.isAlwaysOnTop = true }
+        // Esc работает как системная кнопка «Назад»: окно Compose само превращает его в событие «назад»,
+        // а ComposeBackBridge в корневой композиции передаёт это событие стеку BackHandler
         window.addWindowListener(object : WindowAdapter() {
             override fun windowClosing(e: WindowEvent) {
+                if (AndroidCompatEnv.windowCloseHandler?.invoke(activity) == true) {
+                    // окно только скрыто: приложение продолжает работать (трей), Activity не завершается
+                    e.window.isVisible = false
+                    return
+                }
                 // пользователь закрыл окно — это finish() активити
+                finishActivity(activity, windowDisposed = false)
+            }
+
+            override fun windowClosed(e: WindowEvent) {
+                // окно могли закрыть программно (dispose), минуя windowClosing — активити завершается так же
                 finishActivity(activity, windowDisposed = true)
             }
         })
-        window.setContent { provided() }
-        window.setLocationRelativeTo(null)
-        window.isVisible = true
+        // горячие клавиши не действуют, пока в фокусе поле ввода: это видно из семантики окна
+        // (семантика окна включает попапы и другие корни этой сцены)
+        window.setContent {
+            val owners = { window.semanticsOwners }
+            provideOwners(
+                activity, content,
+                textInputFocused = { owners().any { hasFocusedTextInput(it.rootSemanticsNode) } },
+                sceneHasFocus = { owners().any { hasFocusedElement(it.rootSemanticsNode) } }
+            )
+        }
+        // после собственного обработчика Compose (он забирает фокус первой кнопке): корню горячего окна
+        window.addWindowFocusListener(object : WindowAdapter() {
+            override fun windowGainedFocus(e: WindowEvent) {
+                SwingUtilities.invokeLater { Hotkeys.windowFocusGained() }
+            }
+        })
+        val hidden = AndroidCompatEnv.startHidden
+        AndroidCompatEnv.startHidden = false
+        if (screen != null) {
+            window.setLocation(screen.x, screen.y)
+            window.size = screen.size
+        } else {
+            window.setLocationRelativeTo(null)
+        }
+        window.isVisible = !hidden
+        if (!hidden && (spec.fullScreen || spec.alwaysOnTop)) {
+            // поверх всех окон и с фокусом, что бы ни делал перед этим пользователь
+            if (spec.fullScreen) window.extendedState = Frame.MAXIMIZED_BOTH
+            window.toFront()
+            window.requestFocus()
+            if (spec.alwaysOnTop && !window.isAlwaysOnTop) runCatching { window.isAlwaysOnTop = true }
+        }
     }
 
     /** finish(): жизненный цикл до DESTROYED и закрытие окна. */
@@ -254,12 +345,30 @@ internal object ComponentHost {
         (Context.getApplication() as? Application)?.let(dispatch)
     }
 
-    /** Владельцы жизненного цикла и ViewModel активити — внутри её композиции. */
+    /**
+     * Владельцы жизненного цикла и ViewModel активити — внутри её композиции; туда же встаёт мост
+     * «назад» для стека BackHandler (см. [ComposeBackBridge]).
+     */
     @Composable
-    private fun provideOwners(activity: Activity, content: @Composable () -> Unit) {
+    private fun provideOwners(
+        activity: Activity,
+        content: @Composable () -> Unit,
+        textInputFocused: () -> Boolean,
+        sceneHasFocus: () -> Boolean?
+    ) {
         val locals = ArrayList<ProvidedValue<*>>(2)
         (activity as? LifecycleOwner)?.let { locals.add(LocalLifecycleOwner provides it) }
         (activity as? ViewModelStoreOwner)?.let { locals.add(LocalViewModelStoreOwner provides it) }
-        CompositionLocalProvider(*locals.toTypedArray(), content = content)
+        val hotkeyFocus = remember { FocusRequester() }
+        CompositionLocalProvider(*locals.toTypedArray()) {
+            ComposeBackBridge()
+            // клавиша доходит сюда, только если её не поглотил сфокусированный элемент интерфейса:
+            // так поля ввода и кнопки сохраняют свои клавиши, а остальное получают горячие клавиши приложения
+            // при показе окна фокус у корня: так клавиши работают сразу, а не после первого клика
+            LaunchedEffect(Unit) { runCatching { hotkeyFocus.requestFocus() } }
+            Box(Modifier.hotkeyRoot(hotkeyFocus, textInputFocused, sceneHasFocus)) {
+                content()
+            }
+        }
     }
 }

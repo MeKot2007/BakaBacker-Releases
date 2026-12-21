@@ -27,7 +27,9 @@ class NativeAudioDevice(
     val minRate: Int,
     val maxRate: Int,
     val minChannels: Int,
-    val maxChannels: Int
+    val maxChannels: Int,
+    /** Стандартные частоты, принимаемые железом точно (без пересэмплирования); пусто — диапазон непрерывен. */
+    val rates: IntArray = IntArray(0)
 ) {
     val supportsS16: Boolean get() = flags and NativeAudioBridge.FLAG_S16 != 0
     val supportsS24: Boolean get() = flags and NativeAudioBridge.FLAG_S24 != 0
@@ -44,8 +46,24 @@ class NativeAudioDevice(
     /** Выход без приёмника (HDMI/DisplayPort без подключённого монитора). */
     val isUnplugged: Boolean get() = flags and NativeAudioBridge.FLAG_UNPLUGGED != 0
 
-    /** Поддерживает ли точную частоту (для прямого режима). */
-    fun supportsRate(rate: Int): Boolean = rate in minRate..maxRate
+    /**
+     * Поддерживает ли точная частота без пересэмплирования: железу она должна быть в списке
+     * (если список известен), устройства-плагины принимают весь диапазон.
+     */
+    fun supportsRate(rate: Int): Boolean =
+        if (rates.isEmpty() || !supportsDirect) rate in minRate..maxRate else rate in rates
+
+    /**
+     * Ближайшая поддержанная частота; не ниже [rate], если такая есть (пересэмплирование вверх
+     * ничего не теряет). Когда точный список неизвестен, выбирается из стандартных частот.
+     */
+    fun nearestRate(rate: Int): Int {
+        if (supportsRate(rate)) return rate
+        val discrete = supportsDirect && rates.isNotEmpty()
+        val available = (if (discrete) rates.toList() else NativeAudioBridge.STANDARD_RATES.toList())
+            .filter { it in minRate..maxRate }
+        return available.minByOrNull { candidate -> if (candidate < rate) (rate - candidate) * 2 else candidate - rate } ?: rate
+    }
 }
 
 /**
@@ -56,7 +74,8 @@ internal interface AudioOutputBridge {
     fun listDevices(): List<NativeAudioDevice>
     fun lastError(): String?
     fun open(deviceId: String, sampleRate: Int, channels: Int, format: Int, direct: Boolean, periodFrames: Int, bufferFrames: Int): Long
-    fun writeFully(handle: Long, data: ByteArray, offset: Int, length: Int): Int
+    /** Пишет кадры (блокирует, пока устройство не примет данные); возвращает принятое число либо -1. */
+    fun write(handle: Long, data: ByteArray, offset: Int, length: Int): Int
     fun writableFrames(handle: Long): Int
     fun delayFrames(handle: Long): Int
     fun periodFrames(handle: Long): Int
@@ -71,6 +90,16 @@ internal interface AudioOutputBridge {
  * (`natives/<платформа>/`) и при первом обращении распаковывается в кэш приложения.
  */
 internal object NativeAudioBridge : AudioOutputBridge {
+    /** Тип устройства: 0 встроенный, 1 USB-ЦАП, 2 проводной Hi-Fi, 3 HDMI/SPDIF, 4 Bluetooth. */
+    const val KIND_INTERNAL = 0
+    const val KIND_USB_DAC = 1
+    const val KIND_WIRED_HIFI = 2
+    const val KIND_DIGITAL = 3
+    const val KIND_BLUETOOTH = 4
+
+    /** Стандартные частоты дискретизации — те же, что проверяет нативный мост. */
+    val STANDARD_RATES = intArrayOf(8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 352800, 384000)
+
     const val FLAG_S16 = 1
     const val FLAG_S24 = 2
     const val FLAG_S32 = 4
@@ -141,7 +170,9 @@ internal object NativeAudioBridge : AudioOutputBridge {
                 minRate = fields[4].toInt(),
                 maxRate = fields[5].toInt(),
                 minChannels = fields[6].toInt(),
-                maxChannels = fields[7].toInt()
+                maxChannels = fields[7].toInt(),
+                rates = fields.getOrNull(8)?.takeIf { it.isNotEmpty() }?.split(',')?.mapNotNull { it.toIntOrNull() }?.toIntArray()
+                    ?: IntArray(0)
             )
         }.getOrNull()
     }
@@ -169,8 +200,8 @@ internal object NativeAudioBridge : AudioOutputBridge {
         return nOpen(deviceId, sampleRate, channels, format, direct, periodFrames, bufferFrames)
     }
 
-    override fun writeFully(handle: Long, data: ByteArray, offset: Int, length: Int): Int =
-        nWriteFully(handle, data, offset, length)
+    override fun write(handle: Long, data: ByteArray, offset: Int, length: Int): Int =
+        nWrite(handle, data, offset, length)
 
     override fun writableFrames(handle: Long): Int = nWritableFrames(handle)
 
@@ -204,7 +235,7 @@ internal object NativeAudioBridge : AudioOutputBridge {
         bufferFrames: Int
     ): Long
 
-    private external fun nWriteFully(handle: Long, data: ByteArray, offset: Int, length: Int): Int
+    private external fun nWrite(handle: Long, data: ByteArray, offset: Int, length: Int): Int
     private external fun nWritableFrames(handle: Long): Int
     private external fun nDelayFrames(handle: Long): Int
     private external fun nPeriodFrames(handle: Long): Int

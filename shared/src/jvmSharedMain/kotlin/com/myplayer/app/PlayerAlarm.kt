@@ -51,12 +51,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Alarm
@@ -320,9 +318,19 @@ object AlarmScheduler {
         return cal.timeInMillis
     }
 
+    /**
+     * Оповещение платформы о расписании: будильник поставлен на [triggerAtMs] либо снят (null).
+     * Desktop заводит по нему системный таймер, который будит компьютер к срабатыванию.
+     */
+    @Volatile
+    var scheduleListener: ((triggerAtMs: Long?) -> Unit)? = null
+
     fun schedule(context: Context, config: AlarmConfig) {
-        cancel(context)
-        if (!config.enabled) return
+        clear(context)
+        if (!config.enabled) {
+            scheduleListener?.invoke(null)
+            return
+        }
         scheduleInternal(context, computeNextTriggerTimeMs(config), isSnooze = false)
     }
 
@@ -331,6 +339,12 @@ object AlarmScheduler {
     }
 
     fun cancel(context: Context) {
+        clear(context)
+        scheduleListener?.invoke(null)
+    }
+
+    /** Снимает оба будильника, не оповещая платформу (перерегистрация идёт одним шагом). */
+    private fun clear(context: Context) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         am.cancel(buildReceiverPi(context, false))
         am.cancel(buildReceiverPi(context, true))
@@ -360,6 +374,7 @@ object AlarmScheduler {
         } else {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, triggerPi)
         }
+        scheduleListener?.invoke(triggerAtMs)
     }
 
     private fun buildReceiverPi(context: Context, isSnooze: Boolean): PendingIntent {
@@ -492,8 +507,12 @@ class AlarmRingService : Service() {
     private fun startRinging(isSnooze: Boolean, isTest: Boolean) {
         val config = AlarmStorage.load(this)
         if (!isSnooze && !isTest) {
-            if (config.repeatDays.isEmpty()) AlarmStorage.save(this, config.copy(enabled = false))
-            else AlarmScheduler.schedule(this, config)
+            if (config.repeatDays.isEmpty()) {
+                AlarmStorage.save(this, config.copy(enabled = false))
+                // одноразовый будильник снят: на Desktop расписание регистрирует само приложение
+                // (восстановление после запуска, системный таймер), поэтому его снимают явно
+                AlarmScheduler.cancel(this)
+            } else AlarmScheduler.schedule(this, config)
         }
 
         acquireScreenWakeLock()
@@ -694,6 +713,8 @@ class AlarmRingService : Service() {
 class AlarmRingingActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Desktop: полный экран поверх остальных окон с фокусом; на Android — без действия
+        setDesktopAlarmWindow()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -1124,7 +1145,10 @@ fun AlarmConfigDialog(
 
                 Spacer(Modifier.height(10.dp))
 
-                Surface(
+                // Desktop показывает вместо карточки разрешений Android свои настройки (автозапуск, трей)
+                if (AlarmSystemSettings(context)) {
+                    // занято настройками платформы
+                } else Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                     border = BorderStroke(

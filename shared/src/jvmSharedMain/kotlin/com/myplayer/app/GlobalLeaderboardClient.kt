@@ -26,12 +26,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
@@ -293,12 +291,8 @@ object GlobalLeaderboardManager {
     var authState by mutableStateOf(LeaderboardAuthState())
         private set
 
-    fun currentDeviceName(): String {
-        val brand = Build.MANUFACTURER.orEmpty().trim()
-        val model = Build.MODEL.orEmpty().trim()
-        val combined = if (model.startsWith(brand, ignoreCase = true)) model else "$brand $model"
-        return combined.trim().take(34).ifEmpty { "Android" }
-    }
+    /** Имя устройства в списке сессий аккаунта: модель телефона на Android, система и разрядность на Desktop. */
+    fun currentDeviceName(): String = AppPlatform.bridge?.deviceName() ?: defaultDeviceName()
 
     fun ensureLoaded(context: Context) {
         if (loaded) return

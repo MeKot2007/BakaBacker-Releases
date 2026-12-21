@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -35,11 +36,11 @@ import kotlin.math.*
 private const val SEAL_PREFS = "baka_comm_seal_sumo_prefs"
 private const val SEAL_RADIUS = .185f
 private const val SEAL_RELOAD = 1.55f
-private enum class SealPhase { READY, RUNNING, PAUSED, OVER }
+internal enum class SealPhase { READY, RUNNING, PAUSED, OVER }
 
 private fun Offset.sealUnit() = this / getDistance().coerceAtLeast(.0001f)
 
-private class SumoSeal(start: Float) {
+internal class SumoSeal(start: Float) {
     var pos = Offset(start, 0f)
     var velocity = Offset.Zero
     var boost = 0f
@@ -64,7 +65,7 @@ private class SumoSeal(start: Float) {
     }
 }
 
-private class SealMatch(best: Int) {
+internal class SealMatch(best: Int) {
     var phase by mutableStateOf(SealPhase.READY)
     var wins by mutableIntStateOf(0)
     var losses by mutableIntStateOf(0)
@@ -218,6 +219,12 @@ private val sealBlue = Color(0xFF1674ED)
 private val sealRed = Color(0xFFE64158)
 private val sealInk = Color(0xFF122641)
 
+/** Текущий матч: проверке нужно заглянуть в игру снаружи. */
+internal object SealSumoSession {
+    @Volatile
+    var game: SealMatch? = null
+}
+
 @Composable
 fun CommunitySealSumoScreen(
     currentTrack: AudioTrack?,
@@ -235,6 +242,13 @@ fun CommunitySealSumoScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(SEAL_PREFS, Context.MODE_PRIVATE) }
     val game = remember { SealMatch(prefs.getInt("best", 0)) }
+    // Desktop: клавиатура вместо виртуального стика
+    val keyboardControl = AppPlatform.current.handlesGameKeys
+    val keys = remember { MoveKeys() }
+    DisposableEffect(game) {
+        SealSumoSession.game = game
+        onDispose { if (SealSumoSession.game === game) SealSumoSession.game = null }
+    }
     val vivid = LocalIsVividTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vivid) {
         val scheme = appThemeColorScheme(appTheme, amoledBlack, vivid)
@@ -289,6 +303,7 @@ fun CommunitySealSumoScreen(
             val rawDt = (now - last) / 1_000_000_000f
             last = now
             val dt = rawDt.coerceIn(0f, .05f)
+            if (keyboardControl) game.stick = if (keys.active) Offset(keys.x, keys.y).sealUnit() else Offset.Zero
             val steps = ceil(dt * 120f).toInt().coerceAtLeast(1)
             var hit = false
             val oldBest = game.record
@@ -311,7 +326,38 @@ fun CommunitySealSumoScreen(
         disabledContainerColor = colors.ink.copy(alpha = .14f),
         disabledContentColor = colors.ink.copy(alpha = .75f)
     )
-    Surface(modifier = Modifier.fillMaxSize(), color = screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys(
+                onReleaseAll = {
+                    keys.clear()
+                    game.release()
+                }
+            ) { event ->
+                when {
+                    // Enter — главная кнопка: старт, заново, продолжить
+                    // фазу читаем у движка, а не из снимка композиции: пауза может встать и между кадрами
+                    event.pressed(Key.Enter) && game.phase != SealPhase.RUNNING -> {
+                        if (game.phase == SealPhase.PAUSED) {
+                            game.phase = SealPhase.RUNNING
+                        } else {
+                            tap()
+                            game.start()
+                        }
+                        true
+                    }
+                    // Space — рывок в сторону движения, а стоя — к сопернику
+                    event.pressed(Key.Spacebar) -> {
+                        if (game.dash()) tap()
+                        true
+                    }
+                    keys.onKey(event) -> true
+                    else -> false
+                }
+            },
+        color = screenBg
+    ) {
         AdaptiveGameScaffold(
             playfieldAspectRatio = null,
             contentPadding = PaddingValues(horizontal = 10.dp),
@@ -367,13 +413,23 @@ fun CommunitySealSumoScreen(
             },
             controls = {
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(when {
-                        ready -> "Вы в синем. Ведите пальцем по льду. Вытолкните бота рывком за круг."
-                        paused -> "Без движения рывок направлен на бота."
-                        !running -> "Матч до трёх побед"
-                        else -> "Отпустите палец для автоприцела.\nКрасная стрелка — атака!"
-                    }, Modifier.weight(1f).padding(end = 6.dp), color = colors.ink,
-                        style = MaterialTheme.typography.bodySmall)
+                    Column(Modifier.weight(1f).padding(end = 6.dp)) {
+                        Text(when {
+                            ready -> if (keyboardControl) "Вы в синем. WASD или стрелки — движение. Вытолкните бота рывком за круг."
+                            else "Вы в синем. Ведите пальцем по льду. Вытолкните бота рывком за круг."
+                            paused -> "Без движения рывок направлен на бота."
+                            !running -> "Матч до трёх побед"
+                            else -> if (keyboardControl) "Без движения рывок направлен на бота.\nКрасная стрелка — атака!"
+                            else "Отпустите палец для автоприцела.\nКрасная стрелка — атака!"
+                        }, color = colors.ink, style = MaterialTheme.typography.bodySmall)
+                        if (keyboardControl) GameKeyHints(
+                            hints = listOf("WASD" to "движение", "Space" to "рывок", "Enter" to "старт"),
+                            capColor = screenBg,
+                            borderColor = colors.ink.copy(alpha = .25f),
+                            textColor = colors.ink,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Button(onClick = {
                             when (game.phase) {
@@ -401,7 +457,7 @@ fun CommunitySealSumoScreen(
         ) {
             Box(Modifier.fillMaxSize().clip(RoundedCornerShape(24.dp))
                 .background(colors.sea), contentAlignment = Alignment.Center) {
-                val control = if (!running) Modifier else Modifier.pointerInput(game) {
+                val control = if (!running || keyboardControl) Modifier else Modifier.pointerInput(game) {
                     val radius = 46.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown()

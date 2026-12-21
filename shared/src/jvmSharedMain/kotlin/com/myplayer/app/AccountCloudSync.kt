@@ -362,6 +362,29 @@ object AccountCloudSyncManager {
     }
 
     /**
+     * Объединяет лайки этого устройства с лайками из другого профиля — по переносимой подписи
+     * трека, а не по id файла. Возвращает итоговый список и сохраняет его как отложенный.
+     */
+    internal fun mergeLikedSignatures(context: Context, incoming: List<CloudTrackSignature>): List<CloudTrackSignature> {
+        val merged = LinkedHashMap<String, CloudTrackSignature>()
+        for (sig in loadPendingLikedSignatures(context) + incoming) {
+            val key = AccountCloudSyncLogic.signatureKey(sig)
+            if (key !in merged) merged[key] = sig
+        }
+        val list = merged.values.toList()
+        savePendingLikedSignatures(context, list)
+        return list
+    }
+
+    /** Плейлисты и лайки из другого профиля применены: живой список в плеере перечитывается (вызов в главном потоке). */
+    internal fun notifyProfileRestored(playlists: List<UserPlaylist>, liked: List<CloudTrackSignature>) {
+        mainHandler.post {
+            onCloudPlaylistsAndLikesApplied?.invoke(playlists, liked)
+            onBossStatsUpdated?.invoke()
+        }
+    }
+
+    /**
      * Сбрасывает привязку версии к прошлому аккаунту при выходе (не трогая локальные плейлисты на телефоне).
      */
     fun onAccountLoggedOut(context: Context) {
@@ -515,7 +538,8 @@ object AccountCloudSyncManager {
         mainHandler.post { onDone?.invoke(false, message) }
     }
 
-    private fun buildLocalSyncPayload(context: Context, baseVersion: Int): JSONObject {
+    /** Снимок профиля устройства целиком (гача, плейлисты, босс, лайки) — в облако и в резервную копию. */
+    internal fun buildLocalSyncPayload(context: Context, baseVersion: Int): JSONObject {
         GachaManager.ensureInitialized(context)
         val gachaJson = GachaManager.exportStateToJson()
 

@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -30,6 +29,10 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -44,9 +47,9 @@ import kotlin.math.*
 private const val BG_PREFS = "baka_comm_backgammon_prefs"
 private const val BG_OFF = -1
 private const val BG_NONE = -2
-private enum class BgPhase { READY, RUNNING, PAUSED, OVER }
-private data class BgStep(val from: Int, val to: Int, val die: Int)
-private data class BgUndo(val board: IntArray, val dice: List<Int>, val last: BgStep?)
+internal enum class BgPhase { READY, RUNNING, PAUSED, OVER }
+internal data class BgStep(val from: Int, val to: Int, val die: Int)
+internal data class BgUndo(val board: IntArray, val dice: List<Int>, val last: BgStep?)
 
 // White moves from 24 to 1, black from 1 to 24. Slots 0 and 25 are bars.
 private fun bgBar(side: Int) = if (side == 1) 25 else 0
@@ -150,7 +153,7 @@ private fun bgBot(b: IntArray, side: Int, moves: List<BgStep>): BgStep =
 private fun bgDice(a: Int, b: Int) = if (a == b) List(4) { a } else listOf(a,b)
 private fun bgRoll() = kotlin.random.Random.nextInt(1,7)
 
-private class BgMatch(best: Int) {
+internal class BgMatch(best: Int) {
     var phase by mutableStateOf(BgPhase.READY)
     var solo by mutableStateOf(true)
     var board by mutableStateOf(bgStart())
@@ -161,6 +164,8 @@ private class BgMatch(best: Int) {
     var selected by mutableIntStateOf(BG_NONE)
     var chosen by mutableIntStateOf(0)
     var last by mutableStateOf<BgStep?>(null)
+    /** Перетаскиваемая шашка (Desktop): курсор в координатах доски. */
+    var drag by mutableStateOf<Offset?>(null)
     var turn by mutableIntStateOf(0)
     var revision by mutableIntStateOf(0)
     var record by mutableIntStateOf(best)
@@ -174,6 +179,7 @@ private class BgMatch(best: Int) {
     val options get() = if (chosen == 0) legal else legal.filter { it.die == chosen }
 
     fun pause() {
+        drag = null
         if (phase == BgPhase.RUNNING) phase = BgPhase.PAUSED
     }
 
@@ -204,7 +210,7 @@ private class BgMatch(best: Int) {
         update()
     }
 
-    private fun update() {
+    internal fun update() {
         chosen = 0
         legal = bgLegal(board, side, dice)
         selected = if (legal.isNotEmpty() && board[bgBar(side)] != 0) bgBar(side) else BG_NONE
@@ -336,6 +342,12 @@ private fun bgPalette(
     return BgColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущая партия: проверке нужно заглянуть в игру снаружи. */
+internal object BackgammonSession {
+    @Volatile
+    var game: BgMatch? = null
+}
+
 @Composable
 fun CommunityBackgammonScreen(
     currentTrack: AudioTrack?,
@@ -353,6 +365,10 @@ fun CommunityBackgammonScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(BG_PREFS, Context.MODE_PRIVATE) }
     val game = remember { BgMatch(prefs.getInt("best", 0)) }
+    DisposableEffect(game) {
+        BackgammonSession.game = game
+        onDispose { if (BackgammonSession.game === game) BackgammonSession.game = null }
+    }
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vividTheme, isGlitch) {
@@ -425,7 +441,25 @@ fun CommunityBackgammonScreen(
         disabledContainerColor = colors.ink.copy(alpha = .12f),
         disabledContentColor = colors.ink.copy(alpha = .55f)
     )
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys { event ->
+                when {
+                    event.pressed(Key.Enter) && game.phase != BgPhase.RUNNING -> {
+                        tap()
+                        when {
+                            game.phase == BgPhase.READY -> game.start(true)
+                            game.phase == BgPhase.PAUSED -> game.phase = BgPhase.RUNNING
+                            else -> game.start(game.solo)
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         val winner = if (game.side == 1) "Белые победили" else "Чёрные победили"
         val title = when {
             ready -> "Короткие нарды"
@@ -555,18 +589,59 @@ fun CommunityBackgammonScreen(
             BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 val width = minOf(maxWidth, maxHeight * 1.65f)
                 val height = minOf(maxHeight, width * 1.28f)
-                val input = if (!game.active) Modifier else Modifier.pointerInput(game, revision) {
-                    detectTapGestures { point ->
-                        val col = (point.x * 13f / size.width).toInt().coerceIn(0, 12)
-                        val upper = point.y < size.height / 2f
-                        touch(bgPoint(col, upper))
+                val keyboardControl = AppPlatform.current.handlesGameKeys
+                val input = if (!game.active) Modifier else Modifier.pointerInput(game, revision, keyboardControl) {
+                    fun pointAt(at: Offset): Int {
+                        val col = (at.x * 13f / size.width).toInt().coerceIn(0, 12)
+                        return bgPoint(col, at.y < size.height / 2f)
+                    }
+                    if (keyboardControl) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            val from = pointAt(down.position)
+                            val canDrag = game.options.any { it.from == from }
+                            var moved = false
+                            try {
+                                while (true) {
+                                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                    if (change.isConsumed || !game.active) break
+                                    val delta = change.position - down.position
+                                    if (!moved && delta.getDistance() > viewConfiguration.touchSlop) {
+                                        moved = true
+                                        if (canDrag) game.selected = from
+                                    }
+                                    if (!change.pressed) {
+                                        val to = pointAt(change.position)
+                                        val step = game.options.firstOrNull { it.from == from && it.to == to }
+                                        when {
+                                            // шашка, отпущенная над нужной точкой, идёт туда; иначе — как клик
+                                            moved && canDrag && step != null -> game.move(step)
+                                            else -> touch(from)
+                                        }
+                                        change.consume()
+                                        break
+                                    }
+                                    if (moved && canDrag) game.drag = change.position
+                                    change.consume()
+                                }
+                            } finally {
+                                game.drag = null
+                            }
+                        }
+                    } else {
+                        detectTapGestures { point ->
+                            val col = (point.x * 13f / size.width).toInt().coerceIn(0, 12)
+                            val upper = point.y < size.height / 2f
+                            touch(bgPoint(col, upper))
+                        }
                     }
                 }
                 BgBoard(game, colors, Modifier.size(width, height)
                     .chromaticSplitShape(enabled = isGlitch, shape = boardShape)
                     .clip(boardShape).background(colors.field)
                     .border(if (colors.neon) 1.5.dp else 1.dp, colors.border, boardShape)
-                    .then(input))
+                    .then(input).testTag("bg-board"))
                 if (!running) {
                     Column(Modifier.padding(8.dp).widthIn(max = 346.dp)
                         .chromaticSplitShape(enabled = isGlitch, shape = keyShape)
@@ -610,7 +685,7 @@ fun CommunityBackgammonScreen(
     }
 }
 
-private fun bgPoint(col: Int, top: Boolean): Int = when {
+internal fun bgPoint(col: Int, top: Boolean): Int = when {
     col == 6 -> if (top) 0 else 25
     top -> 13 + col - if (col > 6) 1 else 0
     else -> 12 - col + if (col > 6) 1 else 0
@@ -737,6 +812,12 @@ private fun BgBoard(game: BgMatch, c: BgColors, modifier: Modifier) {
             }
         }
         drawLine(c.ink.copy(alpha = .16f),Offset(w*.3f,h*.5f),Offset(w*12.7f,h*.5f),line*.68f)
+        // перетаскиваемая шашка едет за курсором
+        game.drag?.let { at ->
+            val white = game.side == 1
+            drawCircle(if (white) dark else light, r * 1.08f, at)
+            drawCircle(if (white) light else dark, r * 1.08f - line * .78f, at)
+        }
     }
 }
 

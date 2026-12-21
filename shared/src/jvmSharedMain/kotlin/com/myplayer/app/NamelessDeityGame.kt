@@ -96,8 +96,11 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -424,6 +427,12 @@ private fun playPoshelNaherKickoutAudio(context: Context) {
     }
 }
 
+/** Движок открытого экрана: божество создаёт движок на каждый вход, а проверке нужен к нему доступ. */
+internal object NamelessDeitySession {
+    @Volatile
+    var engine: NamelessDeityEngine? = null
+}
+
 @Composable
 fun NamelessDeityScreen(
     appTheme: AppTheme,
@@ -505,6 +514,30 @@ fun NamelessDeityScreen(
     var isPoshelNaherKickoutActive by remember { mutableStateOf(false) }
     var kickoutAnimTick by remember { mutableIntStateOf(0) }
 
+    // Desktop: клавиатура и мышь вместо относительного перетаскивания
+    val keyboardControl = AppPlatform.current.handlesGameKeys
+    val keys = remember { MoveKeys() }
+    val aim = remember { MouseAim() }
+
+    /** Передаёт движку зажатое и курсор каждый кадр: после паузы и потери фокуса всё на месте. */
+    fun feedInput() {
+        if (!keyboardControl) return
+        engine.setMoveInput(keys.x, keys.y)
+        val cursor = aim.normalized ?: return
+        engine.setAimAngle(atan2(cursor.y - engine.playerY, cursor.x - engine.playerX))
+    }
+
+    fun togglePause() {
+        if (engine.status == BattlePhaseStatus.PLAYING) {
+            engine.pause()
+            audioManager.pauseBgm()
+        } else {
+            engine.resume()
+            audioManager.resumeBgm(engine.bossPhase)
+        }
+        hud = engine.toHudSnapshot()
+    }
+
     val hitTextPaint = remember {
         AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             textAlign = AndroidPaint.Align.CENTER
@@ -578,10 +611,57 @@ fun NamelessDeityScreen(
         onClose()
     }
 
+    DisposableEffect(engine) {
+        // открытый движок виден снаружи: проверкам нужно заглянуть в него
+        NamelessDeitySession.engine = engine
+        onDispose { if (NamelessDeitySession.engine === engine) NamelessDeitySession.engine = null }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF04050B))
+            .gameKeys(
+                onReleaseAll = {
+                    keys.clear()
+                    engine.setFiring(false)
+                }
+            ) { event ->
+                when {
+                    // Space и Shift — рывок; Space на «Принять испытание» и после боя начинает новый
+                    event.pressed(Key.Spacebar, Key.ShiftLeft, Key.ShiftRight) -> {
+                        if (engine.status == BattlePhaseStatus.PLAYING) {
+                            engine.triggerDash()
+                        } else if (event.key == Key.Spacebar && !showIntroOverlay) {
+                            when (hud.status) {
+                                BattlePhaseStatus.MENU, BattlePhaseStatus.VICTORY, BattlePhaseStatus.DEFEAT -> beginBattle(selectedDifficulty)
+                                else -> Unit
+                            }
+                        }
+                        true
+                    }
+                    // Enter — то же, что главная кнопка экрана
+                    event.pressed(Key.Enter) -> {
+                        if (!showIntroOverlay) {
+                            when (hud.status) {
+                                BattlePhaseStatus.MENU, BattlePhaseStatus.VICTORY, BattlePhaseStatus.DEFEAT -> beginBattle(selectedDifficulty)
+                                BattlePhaseStatus.PAUSED -> togglePause()
+                                else -> Unit
+                            }
+                        }
+                        true
+                    }
+                    event.pressed(Key.P) -> {
+                        if (hud.status == BattlePhaseStatus.PLAYING || hud.status == BattlePhaseStatus.PAUSED) togglePause()
+                        true
+                    }
+                    keys.onKey(event) -> {
+                        engine.setMoveInput(keys.x, keys.y)
+                        true
+                    }
+                    else -> false
+                }
+            }
     ) {
         val widthPx = constraints.maxWidth.coerceAtLeast(1).toFloat()
         val heightPx = constraints.maxHeight.coerceAtLeast(1).toFloat()
@@ -595,6 +675,7 @@ fun NamelessDeityScreen(
                     val dt = (nanos - lastNanos) / 1_000_000_000f
                     lastNanos = nanos
 
+                    feedInput()
                     val events = engine.step(dt, aspectRatio)
                     for (ev in events) {
                         audioManager.handleEvent(ev)
@@ -638,19 +719,32 @@ fun NamelessDeityScreen(
             }
         }
 
-        // Игровая арена с относительным управлением пальцем
+        // Игровая арена: на Android — относительное управление пальцем, на Desktop — прицел мышью и огонь
+        val arenaInput = if (keyboardControl) {
+            Modifier.mouseAim(
+                enabled = engine.status == BattlePhaseStatus.PLAYING,
+                onAim = { pos, arenaSize ->
+                    aim.position = pos
+                    aim.size = arenaSize
+                },
+                onFire = { engine.setFiring(it) }
+            )
+        } else {
+            Modifier.pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    engine.moveBy(
+                        dxNorm = dragAmount.x / size.width.coerceAtLeast(1).toFloat(),
+                        dyNorm = dragAmount.y / size.height.coerceAtLeast(1).toFloat()
+                    )
+                }
+            }
+        }
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        engine.moveBy(
-                            dxNorm = dragAmount.x / size.width.coerceAtLeast(1).toFloat(),
-                            dyNorm = dragAmount.y / size.height.coerceAtLeast(1).toFloat()
-                        )
-                    }
-                }
+                .testTag("deity-arena")
+                .then(arenaInput)
         ) {
             @Suppress("UNUSED_EXPRESSION")
             frameTick
@@ -1205,6 +1299,35 @@ fun NamelessDeityScreen(
                 }
             }
 
+            // Выстрелы взгляда и линия прицела (клавиатура и мышь)
+            if (engine.status == BattlePhaseStatus.PLAYING) {
+                for (shot in engine.gazeShots) {
+                    val shotPx = shot.x * size.width
+                    val shotPy = shot.y * size.height
+                    drawLine(
+                        color = playerColor.copy(alpha = 0.88f),
+                        start = Offset(shotPx - shot.vx * size.width * 0.035f, shotPy - shot.vy * size.height * 0.035f),
+                        end = Offset(shotPx, shotPy),
+                        strokeWidth = 3.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+                if (keyboardControl) {
+                    val aimPx = engine.playerX * size.width
+                    val aimPy = engine.playerY * size.height
+                    drawLine(
+                        color = playerColor.copy(alpha = 0.30f),
+                        start = Offset(aimPx, aimPy),
+                        end = Offset(
+                            aimPx + cos(engine.aimAngle) * size.width * 0.11f,
+                            aimPy + sin(engine.aimAngle) * size.height * 0.11f
+                        ),
+                        strokeWidth = 1.5.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+
             // Игрок (светящаяся душа + высококонтрастный обсидиановый контур хитбокса поверх ярких VFX!)
             if (engine.status == BattlePhaseStatus.PLAYING || engine.status == BattlePhaseStatus.PAUSED) {
                 val blinkHide = engine.invulnTimer > 0f && ((engine.invulnTimer * 18f).toInt() % 2 == 0)
@@ -1734,6 +1857,16 @@ fun NamelessDeityScreen(
                         color = Color.White.copy(alpha = 0.8f),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp
+                    )
+                }
+
+                if (keyboardControl) {
+                    GameKeyHints(
+                        hints = listOf("WASD" to "движение", "ЛКМ" to "огонь", "Пробел" to "рывок", "P" to "пауза"),
+                        capColor = Color(0xFF121622),
+                        borderColor = Color(0x33FFFFFF),
+                        textColor = Color.White.copy(alpha = 0.72f),
+                        modifier = Modifier.padding(top = 2.dp)
                     )
                 }
 

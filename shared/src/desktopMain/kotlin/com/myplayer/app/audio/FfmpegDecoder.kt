@@ -3,6 +3,7 @@ package com.myplayer.app.audio
 import org.bytedeco.ffmpeg.avcodec.AVCodecContext
 import org.bytedeco.ffmpeg.avformat.AVFormatContext
 import org.bytedeco.ffmpeg.avformat.AVIOContext
+import org.bytedeco.ffmpeg.avformat.AVInputFormat
 import org.bytedeco.ffmpeg.avformat.Read_packet_Pointer_BytePointer_int
 import org.bytedeco.ffmpeg.avformat.Seek_Pointer_long_int
 import org.bytedeco.ffmpeg.avutil.AVDictionary
@@ -12,6 +13,7 @@ import org.bytedeco.ffmpeg.global.avutil
 import org.bytedeco.ffmpeg.global.swresample
 import org.bytedeco.javacpp.BytePointer
 import org.bytedeco.javacpp.Pointer
+import org.bytedeco.javacpp.PointerPointer
 import java.io.Closeable
 import java.io.IOException
 
@@ -32,37 +34,44 @@ class AudioStreamInfo(
     /** Битность отсчётов источника (разрядность PCM и lossless-кодеков); 0 для lossy-кодеков. */
     val bitsPerSample: Int,
     /** Исходные отсчёты целые (PCM, FLAC, ALAC), а не float (MP3, AAC, Opus). */
-    val integerSource: Boolean
+    val integerSource: Boolean,
+    /** Частота источника; отличается от [sampleRate], когда декодер пересэмплирует на выходе. */
+    val sourceSampleRate: Int = sampleRate
 )
 
 /**
  * Аудиодекодер FFmpeg: читает [MediaInput] через собственный AVIOContext и отдаёт
- * interleaved-PCM в целевом формате ([PcmSampleFormat]) с частотой дискретизации источника.
- * Владеет источником: закрывает его вместе с собой.
+ * interleaved-PCM в целевом формате ([PcmSampleFormat]) с частотой дискретизации источника
+ * либо с заданной ([setOutputSampleRate]). Владеет источником: закрывает его вместе с собой.
  *
  * Не потокобезопасен: один декодер обслуживает один поток (поток декодирования деки).
  */
 internal class FfmpegDecoder private constructor(
     private val input: MediaInput,
+    private val inputGuard: InputGuard,
     private val formatContext: AVFormatContext,
     private val streamIndex: Int,
     private val timeBase: org.bytedeco.ffmpeg.avutil.AVRational,
-    private val avioContext: AVIOContext,
-    private val ioBuffer: BytePointer,
-    private val readCallback: Read_packet_Pointer_BytePointer_int,
-    private val seekCallback: Seek_Pointer_long_int,
+    /** Ввод-вывод приложения; null — поток открыт FFmpeg по адресу. */
+    private val customIo: CustomIo?,
     private val codecContext: AVCodecContext,
     resolvedFormat: Int
 ) : Closeable {
     lateinit var info: AudioStreamInfo
         private set
 
-    /** Формат отдаваемых отсчётов. */
-    val format: Int = resolvedFormat
+    private var outputFormat: Int = resolvedFormat
 
+    /** Формат отсчётов на выходе ([PcmSampleFormat]). */
+    val format: Int get() = outputFormat
+
+    /** Частота на выходе (источника либо заданная целевая). */
     val sampleRate: Int get() = info.sampleRate
     val channels: Int get() = info.channels
     val frameBytes: Int get() = PcmSampleFormat.bytesPerSample(format) * channels
+
+    /** Целевая частота на выходе; 0 — частота источника. */
+    private var outputSampleRate = 0
 
     private val packet = avcodec.av_packet_alloc()
     private val frame = avutil.av_frame_alloc()
@@ -72,6 +81,9 @@ internal class FfmpegDecoder private constructor(
     private var swrReady = false
     private var swrChannels = 0
     private var swrSampleFormat = -1
+    private var swrInputRate = 0
+    private var swrOutputRate = 0
+    private var swrOutputFormat = -1
     private var outputLayout: org.bytedeco.ffmpeg.avutil.AVChannelLayout? = null
     private var outputScratch: BytePointer? = null
     private var outputCapacityFrames = 0
@@ -82,6 +94,11 @@ internal class FfmpegDecoder private constructor(
     private var pendingLimit = 0
     /** Метка времени (мкс от начала трека) первого кадра в [pending]. */
     private var pendingStartUs = 0L
+
+    /** Кадры с меткой раньше этой (мкс от начала трека) отбрасываются после перемотки; MIN_VALUE — отбрасывать нечего. */
+    private var discardUntilUs = Long.MIN_VALUE
+    private var lastBatchStartUs = 0L
+    private var lastBatchFrames = 0
     private var inputEnded = false
     private var closed = false
 
@@ -95,46 +112,215 @@ internal class FfmpegDecoder private constructor(
         /** Флаг AVFormatContext: ввод-вывод полностью обслуживается приложением (AVFMT_FLAG_CUSTOM_IO). */
         private const val AVFMT_FLAG_CUSTOM_IO = 0x0080
 
+        /** Код ошибки EIO для колбэков AVIO. */
+        private const val EIO = -5
+
+        /** Кадров за один слив ресемплера. */
+        private const val DRAIN_FRAMES = 8192
+
         /**
-         * Открывает источник и подбирает декодер. [targetFormat] — формат отсчётов на выходе
+         * На сколько раньше цели запрашивается перемотка в потоке, открытом FFmpeg по адресу:
+         * больше длительности кадра любого аудиокодека, чтобы первый отданный кадр лежал до цели.
+         */
+        private const val EXACT_SEEK_PREROLL_US = 100_000L
+
+        /**
+         * Доступ к источнику из колбэков AVIO. Исключение нельзя бросать через нативный кадр
+         * вызова, поэтому оно запоминается, а FFmpeg получает ошибку ввода-вывода.
+         */
+        internal class InputGuard(private val input: MediaInput) {
+            @Volatile
+            var error: Throwable? = null
+                private set
+
+            fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                try {
+                    input.read(buffer, offset, length)
+                } catch (e: Throwable) {
+                    error = e
+                    EIO
+                }
+
+            fun seek(offset: Long, whence: Int): Long =
+                try {
+                    val result = input.seek(offset, whence)
+                    if (result < 0) -1 else result
+                } catch (e: Throwable) {
+                    error = e
+                    -1
+                }
+
+            fun size(): Long =
+                try {
+                    input.size
+                } catch (e: Throwable) {
+                    error = e
+                    -1
+                }
+        }
+
+        /**
+         * Ввод-вывод, обслуживаемый приложением: буфер AVIO и колбэки. Контекст формата его
+         * не освобождает — он разбирается закрытием.
+         */
+        internal class CustomIo(
+            val avioContext: AVIOContext,
+            val ioBuffer: BytePointer,
+            val readCallback: Read_packet_Pointer_BytePointer_int,
+            val seekCallback: Seek_Pointer_long_int
+        )
+
+        /** Открытый контейнер: владеет источником; декодер забирает его себе. */
+        internal class OpenFormat(
+            val input: MediaInput,
+            val inputGuard: InputGuard,
+            val formatContext: AVFormatContext,
+            val customIo: CustomIo?
+        ) : Closeable {
+            override fun close() = release(formatContext, customIo)
+        }
+
+        /**
+         * Открывает источник и разбирает контейнер, не запуская декодер. При ошибке освобождает
+         * всё, что успело создаться, и закрывает источник.
+         */
+        fun openFormat(input: MediaInput): OpenFormat {
+            Ffmpeg.ensureLoaded()
+            // демуксеры читают числа libc-функциями: дробный разделитель обязан быть точкой
+            NumericLocale.ensureDecimalPoint()
+            return if (input is UrlMediaInput) openByUrl(input) else openCustom(input)
+        }
+
+        /**
+         * Открывает адрес силами самого FFmpeg: протокол http(s), а демуксер HLS читает и плейлист,
+         * и сегменты. Заголовки запроса и таймаут обмена уходят параметрами открытия.
+         */
+        private fun openByUrl(input: UrlMediaInput): OpenFormat {
+            val inputGuard = InputGuard(input)
+            // контекст и параметры передаются «через указатель»: FFmpeg создаёт их сам.
+            // Выделенная под указатели память не очищена, и конструктор от объекта без адреса её
+            // тоже не обнуляет (первый же вызов FFmpeg падает) — NULL записывается явно.
+            val contextPointer = PointerPointer<AVFormatContext>(1L).apply { put(0, null) }
+            val options = PointerPointer<AVDictionary>(1L).apply { put(0, null) }
+            val url = BytePointer(input.url)
+            var opened = false
+            try {
+                fun option(name: String, value: String) {
+                    avutil.av_dict_set(options, BytePointer(name), BytePointer(value), 0)
+                }
+                option("rw_timeout", (input.timeoutMs * 1_000L).toString())
+                val userAgent = input.userAgent ?: input.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                userAgent?.let { option("user_agent", it) }
+                // FFmpeg принимает заголовки одной строкой: строки «Имя: значение» через CRLF
+                val extraHeaders = input.headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+                if (extraHeaders.isNotEmpty()) {
+                    option("headers", extraHeaders.entries.joinToString("") { "${it.key}: ${it.value}\r\n" })
+                }
+                val openResult = avformat.avformat_open_input(contextPointer, url, null as AVInputFormat?, options)
+                if (openResult < 0) throw IOException("Не удалось открыть поток: ${Ffmpeg.errorText(openResult)}")
+                opened = true
+                val context = AVFormatContext(contextPointer.get(0))
+                if (context.isNull) throw IOException("FFmpeg не создал контекст формата")
+                val streamInfoResult = avformat.avformat_find_stream_info(context, null as AVDictionary?)
+                if (streamInfoResult < 0) throw IOException("Не удалось прочитать сведения о потоке: ${Ffmpeg.errorText(streamInfoResult)}")
+                return OpenFormat(input, inputGuard, context, null)
+            } catch (e: Throwable) {
+                // при неудачном открытии FFmpeg освобождает контекст сам — закрывать нечего
+                if (opened) avformat.avformat_close_input(contextPointer)
+                input.close()
+                throw e
+            } finally {
+                // FFmpeg забирает распознанные параметры; остаток освобождается здесь
+                avutil.av_dict_free(AVDictionary(options.get(0)))
+                url.deallocate()
+                contextPointer.deallocate()
+                options.deallocate()
+            }
+        }
+
+        /** Открывает источник, который читается приложением через [MediaInput]. */
+        private fun openCustom(input: MediaInput): OpenFormat {
+            val inputGuard = InputGuard(input)
+            var ioBuffer: BytePointer? = null
+            var avioContext: AVIOContext? = null
+            var formatContext: AVFormatContext? = null
+            var readCallback: Read_packet_Pointer_BytePointer_int? = null
+            var seekCallback: Seek_Pointer_long_int? = null
+            var opened = false
+            try {
+                val scratch = ByteArray(IO_BUFFER_SIZE)
+                val read = object : Read_packet_Pointer_BytePointer_int() {
+                    override fun call(opaque: Pointer?, buffer: BytePointer?, bufferSize: Int): Int {
+                        val count = inputGuard.read(scratch, 0, minOf(scratch.size, bufferSize))
+                        if (count <= 0) return avutil.AVERROR_EOF
+                        buffer!!.put(scratch, 0, count)
+                        return count
+                    }
+                }
+                readCallback = read
+                val seek = object : Seek_Pointer_long_int() {
+                    override fun call(opaque: Pointer?, offset: Long, whence: Int): Long {
+                        // FFmpeg спрашивает длину источника отдельным кодом SEEK_SIZE
+                        if (whence == avformat.AVSEEK_SIZE) return inputGuard.size()
+                        return inputGuard.seek(offset, whence)
+                    }
+                }
+                seekCallback = seek
+                // буфер обязан быть выделен av_malloc: уточняя формат, FFmpeg может увеличить его
+                // realloc'ом, и старый адрес перестанет быть действительным. Поэтому освобождается
+                // только тот буфер, что записан в AVIOContext к моменту закрытия.
+                val buffer = BytePointer(avutil.av_malloc(IO_BUFFER_SIZE.toLong()))
+                ioBuffer = buffer
+                if (buffer.isNull) throw IOException("Не удалось выделить буфер ввода")
+                val io = avformat.avio_alloc_context(buffer, IO_BUFFER_SIZE, 0, null, read, null, seek)
+                if (io == null || io.isNull) throw IOException("Не удалось создать AVIOContext")
+                avioContext = io
+                val context = avformat.avformat_alloc_context()
+                if (context == null || context.isNull) throw IOException("Не удалось создать AVFormatContext")
+                formatContext = context
+                context.pb(io)
+                context.flags(context.flags() or AVFMT_FLAG_CUSTOM_IO)
+                val openResult = avformat.avformat_open_input(context, null as String?, null, null as AVDictionary?)
+                if (openResult < 0) throw IOException("Не удалось открыть источник: ${Ffmpeg.errorText(openResult)}")
+                opened = true
+                val streamInfoResult = avformat.avformat_find_stream_info(context, null as AVDictionary?)
+                if (streamInfoResult < 0) throw IOException("Не удалось прочитать сведения о потоке: ${Ffmpeg.errorText(streamInfoResult)}")
+                return OpenFormat(input, inputGuard, context, CustomIo(io, buffer, read, seek))
+            } catch (e: Throwable) {
+                val context = formatContext
+                val io = avioContext
+                val read = readCallback
+                val seek = seekCallback
+                when {
+                    // при неудачном открытии FFmpeg освобождает контекст сам — остаётся только наш ввод-вывод
+                    opened && context != null && io != null && read != null && seek != null && ioBuffer != null ->
+                        release(context, CustomIo(io, ioBuffer, read, seek))
+                    io != null && !io.isNull -> {
+                        avformat.avio_context_free(io)
+                        read?.deallocate()
+                        seek?.deallocate()
+                    }
+                    else -> {
+                        ioBuffer?.takeIf { !it.isNull }?.let { avutil.av_free(it) }
+                        read?.deallocate()
+                        seek?.deallocate()
+                    }
+                }
+                input.close()
+                inputGuard.error?.let { cause -> if (cause !== e) e.addSuppressed(cause) }
+                throw e
+            }
+        }
+
+        /** Открывает источник и подбирает декодер. [targetFormat] — формат отсчётов на выходе
          * ([PcmSampleFormat]); null — по источнику: целые отсчёты остаются целыми (S16 до 16 бит,
          * иначе S32), float-кодеки идут в F32.
          */
         fun open(input: MediaInput, targetFormat: Int? = null): FfmpegDecoder {
-            Ffmpeg.ensureLoaded()
-            val scratch = ByteArray(IO_BUFFER_SIZE)
-            val readCallback = object : Read_packet_Pointer_BytePointer_int() {
-                override fun call(opaque: Pointer?, buffer: BytePointer?, bufferSize: Int): Int {
-                    val count = input.read(scratch, 0, minOf(scratch.size, bufferSize))
-                    if (count <= 0) return avutil.AVERROR_EOF
-                    buffer!!.put(scratch, 0, count)
-                    return count
-                }
-            }
-            val seekCallback = object : Seek_Pointer_long_int() {
-                override fun call(opaque: Pointer?, offset: Long, whence: Int): Long {
-                    // FFmpeg спрашивает длину источника отдельным кодом SEEK_SIZE
-                    if (whence == avformat.AVSEEK_SIZE) return input.size
-                    val result = input.seek(offset, whence)
-                    return if (result < 0) -1 else result
-                }
-            }
-            val ioBuffer = BytePointer(avutil.av_malloc(IO_BUFFER_SIZE.toLong()))
-            if (ioBuffer.isNull) {
-                input.close()
-                throw IOException("Не удалось выделить буфер ввода")
-            }
-            val avioContext = avformat.avio_alloc_context(ioBuffer, IO_BUFFER_SIZE, 0, null, readCallback, null, seekCallback)
-            val formatContext = avformat.avformat_alloc_context()
+            val handle = openFormat(input)
+            val formatContext = handle.formatContext
             var codecContext: AVCodecContext? = null
             try {
-                if (avioContext == null || avioContext.isNull) throw IOException("Не удалось создать AVIOContext")
-                formatContext.pb(avioContext)
-                formatContext.flags(formatContext.flags() or AVFMT_FLAG_CUSTOM_IO)
-                val openResult = avformat.avformat_open_input(formatContext, null as String?, null, null as AVDictionary?)
-                if (openResult < 0) throw IOException("Не удалось открыть источник: ${Ffmpeg.errorText(openResult)}")
-                val streamInfoResult = avformat.avformat_find_stream_info(formatContext, null as AVDictionary?)
-                if (streamInfoResult < 0) throw IOException("Не удалось прочитать сведения о потоке: ${Ffmpeg.errorText(streamInfoResult)}")
                 val streamIndex = avformat.av_find_best_stream(
                     formatContext, avutil.AVMEDIA_TYPE_AUDIO, -1, -1, null as org.bytedeco.ffmpeg.avcodec.AVCodec?, 0
                 )
@@ -174,8 +360,7 @@ internal class FfmpegDecoder private constructor(
                     else -> PcmSampleFormat.S32
                 }
                 val decoder = FfmpegDecoder(
-                    input, formatContext, streamIndex, timeBase, avioContext, ioBuffer,
-                    readCallback, seekCallback, opened, resolvedFormat
+                    input, handle.inputGuard, formatContext, streamIndex, timeBase, handle.customIo, opened, resolvedFormat
                 )
                 decoder.info = AudioStreamInfo(
                     sampleRate = sampleRate,
@@ -186,36 +371,37 @@ internal class FfmpegDecoder private constructor(
                     containerName = formatContext.iformat()?.let { Ffmpeg.stringOf(it.name()) } ?: "",
                     bitRate = bitRate,
                     bitsPerSample = bitsPerSample,
-                    integerSource = integerSource
+                    integerSource = integerSource,
+                    sourceSampleRate = sampleRate
                 )
                 return decoder
             } catch (e: Throwable) {
                 codecContext?.let { avcodec.avcodec_free_context(it) }
-                releaseCustomIo(formatContext, avioContext, ioBuffer, readCallback, seekCallback)
-                input.close()
+                handle.close()
+                handle.inputGuard.error?.let { cause -> if (cause !== e) e.addSuppressed(cause) }
                 throw e
             }
         }
 
-        /** Разбирает контекст формата и созданный приложением AVIOContext с его буфером. */
-        private fun releaseCustomIo(
-            formatContext: AVFormatContext,
-            avioContext: AVIOContext?,
-            ioBuffer: BytePointer,
-            readCallback: Read_packet_Pointer_BytePointer_int,
-            seekCallback: Seek_Pointer_long_int
-        ) {
+        /** Закрывает контекст формата, а с ним — и ввод-вывод приложения, если контейнер им читался. */
+        private fun release(formatContext: AVFormatContext, customIo: CustomIo?) {
             // контекст формата освобождает всё, кроме собственного AVIO: он остаётся за приложением
             avformat.avformat_close_input(formatContext)
-            if (avioContext != null && !avioContext.isNull) {
+            customIo?.let { releaseCustomIo(it) }
+        }
+
+        private fun releaseCustomIo(customIo: CustomIo) {
+            val avioContext = customIo.avioContext
+            if (!avioContext.isNull) {
                 // FFmpeg мог заменить буфер на больший: освобождается тот, что записан в контексте
-                val internalBuffer = avioContext.buffer()
-                if (!internalBuffer.isNull && internalBuffer.address() != ioBuffer.address()) avutil.av_free(internalBuffer)
+                val currentBuffer = avioContext.buffer()
+                if (!currentBuffer.isNull) avutil.av_free(currentBuffer)
                 avformat.avio_context_free(avioContext)
+            } else if (!customIo.ioBuffer.isNull) {
+                avutil.av_free(customIo.ioBuffer)
             }
-            if (!ioBuffer.isNull) avutil.av_free(ioBuffer)
-            readCallback.deallocate()
-            seekCallback.deallocate()
+            customIo.readCallback.deallocate()
+            customIo.seekCallback.deallocate()
         }
 
         /** Переводит метку времени из единиц тайм-базы потока в микросекунды. */
@@ -227,11 +413,56 @@ internal class FfmpegDecoder private constructor(
     var chunkStartUs: Long = 0L
         private set
 
-    /** Перемотка к позиции [positionUs] (от начала трека); первые кадры могут идти чуть раньше цели. */
+    /**
+     * Задаёт формат отсчётов на выходе; вызывается до первого кадра либо после [seekTo].
+     * S24 — те же данные, что S32 (24 бита в 32-битном контейнере).
+     */
+    fun setOutputFormat(format: Int) {
+        val target = if (format == PcmSampleFormat.S24) PcmSampleFormat.S24 else format
+        if (target == outputFormat) return
+        outputFormat = target
+        swrContext?.let {
+            swresample.swr_close(it)
+            swrReady = false
+        }
+        pendingOffset = 0
+        pendingLimit = 0
+        // размер кадра меняется: прежний выходной буфер не годится
+        outputScratch?.deallocate()
+        outputScratch = null
+        outputCapacityFrames = 0
+    }
+
+    /** true, когда выход идёт с другой частотой, чем у источника (ресемплер держит часть отсчётов). */
+    val resampling: Boolean get() = outputSampleRate > 0 && outputSampleRate != info.sourceSampleRate
+
+    /**
+     * Задаёт частоту отсчётов на выходе (ресемплирование через swresample); 0 — частота
+     * источника. Вызывается до первого кадра либо после [seekTo].
+     */
+    fun setOutputSampleRate(rate: Int) {
+        outputSampleRate = if (rate <= 0) 0 else rate
+        info = AudioStreamInfo(
+            if (outputSampleRate > 0) outputSampleRate else info.sourceSampleRate, info.channels,
+            info.durationUs, info.startUs, info.codecName, info.containerName, info.bitRate,
+            info.bitsPerSample, info.integerSource, info.sourceSampleRate
+        )
+    }
+
+    /**
+     * Перемотка к позиции [positionUs] (от начала трека); первые кадры могут идти чуть раньше цели.
+     * Поток, открытый FFmpeg по адресу (HLS), перематывается неточно: демуксер отбрасывает
+     * пакеты до точки запроса, но первый кадр может оказаться и заметно раньше неё, и позже.
+     * Поэтому запрашивается чуть раньше цели, а кадры до цели декодируются и отбрасываются —
+     * позиция на выходе получается точной.
+     */
     fun seekTo(positionUs: Long) {
         val targetUs = info.startUs + positionUs.coerceAtLeast(0L)
+        val exact = customIo == null
+        // HLS отдаёт первый кадр не раньше точки запроса и на границе кадра: просим на упреждение раньше
+        val requestUs = if (exact) maxOf(info.startUs, targetUs - EXACT_SEEK_PREROLL_US) else targetUs
         // мкс → единицы тайм-базы потока
-        val timestamp = targetUs * timeBase.den() / (timeBase.num().toLong() * 1_000_000L)
+        val timestamp = requestUs * timeBase.den() / (timeBase.num().toLong() * 1_000_000L)
         avcodec.avcodec_flush_buffers(codecContext)
         swrContext?.let {
             swresample.swr_close(it)
@@ -243,6 +474,8 @@ internal class FfmpegDecoder private constructor(
         endOfInput = false
         val result = avformat.av_seek_frame(formatContext, streamIndex, timestamp, avformat.AVSEEK_FLAG_BACKWARD)
         if (result < 0) throw IOException("Не удалось перемотать: ${Ffmpeg.errorText(result)}")
+        // отбрасываются кадры до цели; метки кадров считаются от начала трека, как и цель
+        discardUntilUs = if (exact) positionUs.coerceAtLeast(0L) else Long.MIN_VALUE
     }
 
     /**
@@ -274,11 +507,13 @@ internal class FfmpegDecoder private constructor(
                 continue
             }
             if (received == avutil.AVERROR_EOF || inputEnded) {
+                if (drainResampler()) return true
                 endOfInput = true
                 return false
             }
             // иначе (обычно EAGAIN) декодеру нужен следующий пакет
             if (!feedPacket()) {
+                inputGuard.error?.let { throw IOException("Ошибка чтения источника", it) }
                 inputEnded = true
                 // пустой пакет сообщает декодеру о конце данных: он отдаёт удержанные кадры
                 avcodec.avcodec_send_packet(codecContext, null as org.bytedeco.ffmpeg.avcodec.AVPacket?)
@@ -308,12 +543,62 @@ internal class FfmpegDecoder private constructor(
         var produced = swresample.swr_convert(swr, outputHolder, capacity, frame.extended_data(), inputSamples)
         if (produced < 0) produced = 0
         if (produced <= 0) return false
+        var startUs = frameStartUs() ?: return false
+        var skipBytes = 0
+        if (startUs < discardUntilUs) {
+            // кадр целиком до цели перемотки не выводится; часть кадра до цели отбрасывается
+            val skipFrames = ((discardUntilUs - startUs) * sampleRate / 1_000_000L).toInt()
+            if (skipFrames >= produced) return false
+            skipBytes = skipFrames * frameBytes
+            startUs += skipFrames * 1_000_000L / sampleRate
+        }
+        discardUntilUs = Long.MIN_VALUE
+        val bytes = produced * frameBytes - skipBytes
+        if (pending.size < bytes) pending = ByteArray(bytes)
+        // байты читаются со сдвигом: начало кадра уже отброшено
+        val scratch = outputScratch!!
+        scratch.position(skipBytes.toLong())
+        scratch.get(pending, 0, bytes)
+        scratch.position(0L)
+        pendingOffset = 0
+        pendingLimit = bytes
+        pendingStartUs = startUs
+        lastBatchStartUs = pendingStartUs
+        lastBatchFrames = produced - (skipBytes / frameBytes)
+        return true
+    }
+
+    /**
+     * Метка времени кадра в мкс от начала трека. Кадр без метки после точной перемотки лежит
+     * до цели (демуксер HLS отдаёт первые кадры сегмента без меток) — он не выводится (null);
+     * иначе кадр без метки следует за предыдущим.
+     */
+    private fun frameStartUs(): Long? {
+        val stamp = frame.best_effort_timestamp()
+        if (stamp != avutil.AV_NOPTS_VALUE) return rescaleToUs(stamp, timeBase) - info.startUs
+        if (discardUntilUs != Long.MIN_VALUE) return null
+        return lastBatchStartUs + lastBatchFrames * 1_000_000L / sampleRate
+    }
+
+    /**
+     * Отдаёт отсчёты, которые ресемплер удержал после конца входа; false — удержанного нет.
+     * Без ресемплирования swresample ничего не буферизует.
+     */
+    private fun drainResampler(): Boolean {
+        if (!resampling) return false
+        val swr = swrContext ?: return false
+        ensureOutputScratch(DRAIN_FRAMES)
+        var produced = swresample.swr_convert(swr, outputHolder, DRAIN_FRAMES, null, 0)
+        if (produced < 0) produced = 0
+        if (produced <= 0) return false
         val bytes = produced * frameBytes
         if (pending.size < bytes) pending = ByteArray(bytes)
         outputScratch!!.get(pending, 0, bytes)
         pendingOffset = 0
         pendingLimit = bytes
-        pendingStartUs = rescaleToUs(frame.best_effort_timestamp(), timeBase) - info.startUs
+        pendingStartUs = lastBatchStartUs + lastBatchFrames * 1_000_000L / sampleRate
+        lastBatchStartUs = pendingStartUs
+        lastBatchFrames = produced
         return true
     }
 
@@ -321,15 +606,18 @@ internal class FfmpegDecoder private constructor(
     private fun ensureSwr() {
         val channelsNow = frame.ch_layout().nb_channels()
         val formatNow = frame.format()
-        val rateNow = frame.sample_rate().takeIf { it > 0 } ?: info.sampleRate
-        if (channelsNow != info.channels || rateNow != info.sampleRate) {
+        val rateNow = frame.sample_rate().takeIf { it > 0 } ?: info.sourceSampleRate
+        if (channelsNow != info.channels || rateNow != info.sourceSampleRate) {
             // в заголовке были неверные сведения: верные даёт только первый кадр
             info = AudioStreamInfo(
-                rateNow, channelsNow, info.durationUs, info.startUs, info.codecName, info.containerName,
-                info.bitRate, info.bitsPerSample, info.integerSource
+                if (outputSampleRate > 0) outputSampleRate else rateNow, channelsNow, info.durationUs, info.startUs,
+                info.codecName, info.containerName, info.bitRate, info.bitsPerSample, info.integerSource, rateNow
             )
         }
-        if (swrContext == null || channelsNow != swrChannels || formatNow != swrSampleFormat) {
+        val outRate = if (outputSampleRate > 0) outputSampleRate else rateNow
+        if (swrContext == null || channelsNow != swrChannels || formatNow != swrSampleFormat ||
+            rateNow != swrInputRate || outRate != swrOutputRate || format != swrOutputFormat
+        ) {
             swrContext?.let { swresample.swr_free(it) }
             swrContext = null
             if (outputLayout == null || swrChannels != channelsNow) {
@@ -344,7 +632,7 @@ internal class FfmpegDecoder private constructor(
         if (swrContext == null) {
             val swr = org.bytedeco.ffmpeg.swresample.SwrContext(null)
             val result = swresample.swr_alloc_set_opts2(
-                swr, layout, Ffmpeg.avSampleFormatOf(format), rateNow,
+                swr, layout, Ffmpeg.avSampleFormatOf(format), outRate,
                 frame.ch_layout(), formatNow, rateNow, 0, null
             )
             if (result < 0 || swr.isNull) {
@@ -353,6 +641,9 @@ internal class FfmpegDecoder private constructor(
             swrContext = swr
             swrChannels = channelsNow
             swrSampleFormat = formatNow
+            swrInputRate = rateNow
+            swrOutputRate = outRate
+            swrOutputFormat = format
             swrReady = false
         }
         val swr = swrContext ?: return
@@ -385,7 +676,7 @@ internal class FfmpegDecoder private constructor(
         avutil.av_frame_free(frame)
         avcodec.av_packet_free(packet)
         avcodec.avcodec_free_context(codecContext)
-        releaseCustomIo(formatContext, avioContext, ioBuffer, readCallback, seekCallback)
+        release(formatContext, customIo)
         input.close()
     }
 }

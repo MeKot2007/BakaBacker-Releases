@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -26,6 +25,10 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -40,9 +43,9 @@ import kotlin.math.*
 private const val GO_PREFS = "baka_comm_go_prefs"
 private const val GO_SIZE = 9
 private const val GO_CELLS = GO_SIZE * GO_SIZE
-private const val GO_PASS = -1
-private const val GO_BLACK = 1
-private const val GO_WHITE = 2
+internal const val GO_PASS = -1
+internal const val GO_BLACK = 1
+internal const val GO_WHITE = 2
 private const val GO_KOMI = 7.5
 
 private val goNeighbors = Array(GO_CELLS) { i ->
@@ -153,15 +156,17 @@ private fun goChoose(board: IntArray, history: Set<String>, passed: Boolean): In
     return choice
 }
 
-private enum class GoPhase { READY, RUNNING, PAUSED, REVIEW, OVER }
+internal enum class GoPhase { READY, RUNNING, PAUSED, REVIEW, OVER }
 
-private class GoMatch(best: Int) {
+internal class GoMatch(best: Int) {
     var phase by mutableStateOf(GoPhase.READY)
     var solo by mutableStateOf(true)
     var board by mutableStateOf(IntArray(GO_CELLS))
     var turn by mutableIntStateOf(GO_BLACK)
     var last by mutableIntStateOf(GO_PASS)
     var selected by mutableIntStateOf(GO_PASS)
+    /** Пересечение под курсором (Desktop): камень-призрак виден до клика. */
+    var hover by mutableIntStateOf(GO_PASS)
     var moves by mutableIntStateOf(0)
     var passes by mutableIntStateOf(0)
     var blackTakes by mutableIntStateOf(0)
@@ -183,6 +188,7 @@ private class GoMatch(best: Int) {
         history.add(goKey(board))
         last = GO_PASS
         selected = GO_PASS
+        hover = GO_PASS
         moves = 0
         passes = 0
         blackTakes = 0
@@ -312,6 +318,12 @@ private fun goPalette(
     return GoColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущая партия: проверке нужно заглянуть в игру снаружи. */
+internal object GoSession {
+    @Volatile
+    var game: GoMatch? = null
+}
+
 @Composable
 fun CommunityGoScreen(
     currentTrack: AudioTrack?,
@@ -329,6 +341,12 @@ fun CommunityGoScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(GO_PREFS, Context.MODE_PRIVATE) }
     val game = remember { GoMatch(prefs.getInt("best", 0)) }
+    DisposableEffect(game) {
+        GoSession.game = game
+        onDispose { if (GoSession.game === game) GoSession.game = null }
+    }
+    // Desktop: призрак камня под курсором, клик сразу ставит камень
+    val keyboardControl = AppPlatform.current.handlesGameKeys
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vividTheme, isGlitch) {
@@ -403,7 +421,25 @@ fun CommunityGoScreen(
         disabledContainerColor = colors.ink.copy(alpha = .12f),
         disabledContentColor = colors.ink.copy(alpha = .55f)
     )
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys { event ->
+                when {
+                    // на заставке и на паузе Enter — главная кнопка
+                    event.pressed(Key.Enter) && (game.phase == GoPhase.READY || game.phase == GoPhase.PAUSED) -> {
+                        tap()
+                        if (game.phase == GoPhase.READY) {
+                            game.solo = true
+                            game.phase = GoPhase.RUNNING
+                        } else game.phase = GoPhase.RUNNING
+                        true
+                    }
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         val current = if (game.turn == GO_BLACK) "чёрных" else "белых"
         val heading = when {
             ready -> "Доска 9 × 9"
@@ -477,7 +513,8 @@ fun CommunityGoScreen(
                     game.selected >= 0 -> "Выбрано " + "ABCDEFGHJ"[game.selected % 9] + (9 - game.selected / 9) + " · подтвердите ход"
                     game.note.isNotEmpty() -> game.note
                     game.botTurn -> "Белые выбирают ход"
-                    else -> "Коснитесь пересечения и нажмите «Ход»"
+                    else -> if (keyboardControl) "Кликните по пересечению — камень встанет, как призрак под курсором"
+                    else "Коснитесь пересечения и нажмите «Ход»"
                 }
                 Text(hint, Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 7.dp),
                     color = colors.ink, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall)
@@ -512,14 +549,52 @@ fun CommunityGoScreen(
             }
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                val input = if (running || review) Modifier.pointerInput(game, version, game.phase) {
-                    detectTapGestures { point ->
+                val input = if (running || review) Modifier.pointerInput(game, version, game.phase, keyboardControl) {
+                    fun cellAt(at: Offset): Int {
                         val step = min(size.width, size.height) / 9.4f
-                        val x = ((point.x - size.width / 2f) / step + 4f).roundToInt()
-                        val y = ((point.y - size.height / 2f) / step + 4f).roundToInt()
-                        if (x in 0..8 && y in 0..8 && (game.playing || game.phase == GoPhase.REVIEW)) {
-                            game.select(y * GO_SIZE + x)
-                            tap()
+                        val x = ((at.x - size.width / 2f) / step + 4f).roundToInt()
+                        val y = ((at.y - size.height / 2f) / step + 4f).roundToInt()
+                        return if (x in 0..8 && y in 0..8) y * GO_SIZE + x else GO_PASS
+                    }
+                    if (keyboardControl) {
+                        // курсор показывает камень заранее; клик ставит его
+                        awaitPointerEventScope {
+                            var pressed: PointerId? = null
+                            var down = Offset.Zero
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull()
+                                if (change != null) when (event.type) {
+                                    // курсор может въехать в поле уже снаружи — тогда событие Enter, а не Move
+                                    PointerEventType.Move, PointerEventType.Enter -> game.hover = cellAt(change.position)
+                                    PointerEventType.Press -> {
+                                        pressed = change.id
+                                        down = change.position
+                                    }
+                                    PointerEventType.Release -> if (change.id == pressed) {
+                                        pressed = null
+                                        val cell = cellAt(change.position)
+                                        val still = (change.position - down).getDistance() < viewConfiguration.touchSlop
+                                        if (cell >= 0 && still && (game.playing || game.phase == GoPhase.REVIEW)) {
+                                            // призрак под курсором и был превью: клик сразу ставит камень,
+                                            // запретную точку объясняет select()
+                                            game.select(cell)
+                                            if (game.playing) submit(cell) else tap()
+                                        }
+                                    }
+                                    PointerEventType.Exit -> game.hover = GO_PASS
+                                }
+                            }
+                        }
+                    } else {
+                        detectTapGestures { point ->
+                            val step = min(size.width, size.height) / 9.4f
+                            val x = ((point.x - size.width / 2f) / step + 4f).roundToInt()
+                            val y = ((point.y - size.height / 2f) / step + 4f).roundToInt()
+                            if (x in 0..8 && y in 0..8 && (game.playing || game.phase == GoPhase.REVIEW)) {
+                                game.select(y * GO_SIZE + x)
+                                tap()
+                            }
                         }
                     }
                 } else Modifier
@@ -527,7 +602,7 @@ fun CommunityGoScreen(
                     .chromaticSplitShape(enabled = isGlitch, shape = boardShape)
                     .clip(boardShape).background(colors.field)
                     .border(if (colors.neon) 1.5.dp else 1.dp, colors.border, boardShape)
-                    .then(input)) {
+                    .then(input).testTag("go-board")) {
                     drawGoBoard(game, colors, if (review || over) area else null)
                 }
                 if (panel) {
@@ -605,7 +680,8 @@ private fun DrawScope.drawGoBoard(game: GoMatch, c: GoColors, area: GoArea?) {
     for (i in goStars) drawCircle(line, step * .082f, point(i))
     for (i in game.board.indices) {
         val p = point(i)
-        val preview = game.selected == i
+        val hovered = game.hover == i && game.selected != i && game.board[i] == 0 && game.playing
+        val preview = game.selected == i || hovered
         val stone = if (preview) game.turn else game.board[i]
         val removed = i in game.dead
         if (stone != 0) {
@@ -614,7 +690,7 @@ private fun DrawScope.drawGoBoard(game: GoMatch, c: GoColors, area: GoArea?) {
             val opposite = if (dark) white else black
             val tint = if (dark) c.accent else c.secondary
             val radius = step * .437f * if (i == game.last) (.65f + .35f * game.progress) else 1f
-            val alpha = if (removed) .24f else if (preview) .61f else 1f
+            val alpha = if (removed) .24f else if (game.selected == i) .61f else if (hovered) .36f else 1f
             if (c.neon) {
                 drawCircle(tint.copy(alpha = .09f), radius * 1.34f, p)
                 drawCircle(tint.copy(alpha = .22f), radius * 1.15f, p)

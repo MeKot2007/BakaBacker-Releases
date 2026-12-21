@@ -22,12 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -77,10 +75,16 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,25 +113,25 @@ private const val HOLD_EARLY_GRACE_MS = 340.0
 
 private enum class SekaiScreenPhase { LOBBY, ANALYZING, PLAYING, RESULTS }
 
-private enum class HitJudgment(val label: String, val color: Color, val accuracyWeight: Float, val basePoints: Int) {
+internal enum class HitJudgment(val label: String, val color: Color, val accuracyWeight: Float, val basePoints: Int) {
     PERFECT("PERFECT", Color(0xFF39E5FF), 1.0f, 1000),
     GREAT("GREAT", Color(0xFFFF7AD9), 0.75f, 700),
     GOOD("GOOD", Color(0xFF69E050), 0.45f, 400),
     MISS("MISS", Color(0xFF9EA5B0), 0.0f, 0)
 }
 
-private enum class NotePlayState { PENDING, HOLDING, HIT, MISSED }
+internal enum class NotePlayState { PENDING, HOLDING, HIT, MISSED }
 
-private class RuntimeNote(
+internal class RuntimeNote(
     val note: SekaiNote,
     var doublePartnerLane: Int = -1,
     var state: NotePlayState = NotePlayState.PENDING,
     var nextHoldTickMs: Double = note.startTimeMs + HOLD_TICK_MS
 )
 
-private data class HitRipple(val lane: Int, val color: Color, val createdRealMs: Long)
+internal data class HitRipple(val lane: Int, val color: Color, val createdRealMs: Long)
 
-private data class SekaiHudSnapshot(
+internal data class SekaiHudSnapshot(
     val score: Int = 0,
     val combo: Int = 0,
     val accuracy: Float = 100f,
@@ -138,14 +142,14 @@ private data class SekaiHudSnapshot(
     val progress: Float = 0f
 )
 
-private data class SekaiGameResult(
+internal data class SekaiGameResult(
     val track: AudioTrack, val difficulty: SekaiDifficulty, val score: Int, val accuracy: Float,
     val maxCombo: Int, val perfectCount: Int, val greatCount: Int, val goodCount: Int, val missCount: Int,
     val rank: String, val isFullCombo: Boolean, val isAllPerfect: Boolean, val isNewRecord: Boolean,
     val avgTimingOffsetMs: Int = 0
 )
 
-private class SekaiGameplayEngine(val chart: SekaiChart, val audioOffsetMs: Int) {
+internal class SekaiGameplayEngine(val chart: SekaiChart, val audioOffsetMs: Int) {
     val runtimeNotes: Array<RuntimeNote> = Array(chart.notes.size) { RuntimeNote(chart.notes[it]) }
     val lanePressCount = IntArray(4)
     val ripples = ArrayList<HitRipple>(24)
@@ -419,6 +423,21 @@ fun BakaSekaiScreen(
     var selectedDifficulty by remember { mutableStateOf(SekaiDifficulty.NORMAL) }
     var noteSpeed by remember { mutableFloatStateOf(SekaiPrefsStorage.getNoteSpeed(context)) }
     var audioOffsetMs by remember { mutableIntStateOf(SekaiPrefsStorage.getAudioOffsetMs(context)) }
+    var laneKeys by remember { mutableStateOf(SekaiPrefsStorage.getLaneKeys(context)) }
+    var capturingLane by remember { mutableIntStateOf(-1) }
+
+    /** Новая клавиша дорожки: если она уже занята — дорожки меняются клавишами. */
+    fun bindLaneKey(key: Key) {
+        val lane = capturingLane
+        capturingLane = -1
+        if (lane < 0 || key == Key.Escape) return
+        val next = laneKeys.toMutableList()
+        val takenBy = next.indexOf(key)
+        if (takenBy >= 0 && takenBy != lane) next[takenBy] = next[lane]
+        next[lane] = key
+        laneKeys = next
+        SekaiPrefsStorage.saveLaneKeys(context, next)
+    }
 
     var analyzeProgress by remember { mutableFloatStateOf(0f) }
     var activeChart by remember { mutableStateOf<SekaiChart?>(null) }
@@ -447,7 +466,12 @@ fun BakaSekaiScreen(
         }
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .keyCapture(active = capturingLane >= 0) { event -> bindLaneKey(event.key) },
+        color = MaterialTheme.colorScheme.background
+    ) {
         when (phase) {
             SekaiScreenPhase.LOBBY -> SekaiLobbyView(
                 tracks, selectedTrack, selectedDifficulty, noteSpeed, audioOffsetMs, playSessionNonce,
@@ -460,6 +484,7 @@ fun BakaSekaiScreen(
                 onSelectDifficulty = { selectedDifficulty = it },
                 onChangeNoteSpeed = { noteSpeed = it; SekaiPrefsStorage.saveNoteSpeed(context, it) },
                 onChangeAudioOffset = { audioOffsetMs = it; SekaiPrefsStorage.saveAudioOffsetMs(context, it) },
+                laneKeys = laneKeys, capturingLane = capturingLane, onCaptureLane = { capturingLane = it },
                 onOpenTrackPicker = { isTrackPickerOpen = true },
                 onStartGame = ::launchSong,
                 onClose = onClose
@@ -471,7 +496,7 @@ fun BakaSekaiScreen(
                 val track = selectedTrack; val chart = activeChart
                 if (track != null && chart != null) {
                     SekaiGameplayView(
-                        playSessionNonce, track, chart, noteSpeed, audioOffsetMs,
+                        playSessionNonce, track, chart, noteSpeed, audioOffsetMs, laneKeys,
                         appTheme, amoledBlack, gameTheme, gameSecondaryTheme,
                         onFinish = { gameResult = it; phase = SekaiScreenPhase.RESULTS },
                         onRestart = { playSessionNonce++ },
@@ -498,6 +523,7 @@ fun BakaSekaiScreen(
 private fun SekaiLobbyView(
     tracks: List<AudioTrack>, selectedTrack: AudioTrack?, selectedDifficulty: SekaiDifficulty,
     noteSpeed: Float, audioOffsetMs: Int, refreshKey: Int,
+    laneKeys: List<Key>, capturingLane: Int, onCaptureLane: (Int) -> Unit,
     appTheme: AppTheme, amoledBlack: Boolean,
     gameTheme: GameTheme, gameSecondaryTheme: AppTheme,
     onSelectGameTheme: (GameTheme) -> Unit, onSelectGameSecondaryTheme: (AppTheme) -> Unit,
@@ -605,6 +631,28 @@ private fun SekaiLobbyView(
                         }
                         Slider(value = audioOffsetMs.toFloat(), onValueChange = { onChangeAudioOffset(((it / 10f).roundToInt()) * 10) }, valueRange = -200f..200f)
                         Text("Если ноты идут раньше звука в Bluetooth-наушниках — сдвиньте ползунок в плюс (+50..+150 мс).", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                        if (AppPlatform.current.handlesGameKeys) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 4.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Клавиши дорожек", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Spacer(Modifier.weight(1f))
+                                laneKeys.forEachIndexed { lane, key ->
+                                    SekaiKeyChip(
+                                        label = keyLabel(key),
+                                        waiting = capturingLane == lane,
+                                        modifier = Modifier.testTag("sekai-key-$lane")
+                                    ) {
+                                        onCaptureLane(if (capturingLane == lane) -1 else lane)
+                                    }
+                                }
+                            }
+                            Text(
+                                text = if (capturingLane >= 0) "Нажмите клавишу для дорожки ${capturingLane + 1}. Esc — отмена." else "Клик по клавише переназначает её.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (capturingLane >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -641,14 +689,27 @@ private fun SekaiAnalyzingView(track: AudioTrack?, difficulty: SekaiDifficulty, 
     }
 }
 
+/** Движок текущей партии: проверке нужно заглянуть в него снаружи. */
+internal object SekaiSession {
+    @Volatile
+    var engine: SekaiGameplayEngine? = null
+}
+
 @Composable
 private fun SekaiGameplayView(
     sessionKey: Int, track: AudioTrack, chart: SekaiChart, noteSpeed: Float, audioOffsetMs: Int,
+    laneKeys: List<Key>,
     appTheme: AppTheme, amoledBlack: Boolean, gameTheme: GameTheme, gameSecondaryTheme: AppTheme,
     onFinish: (SekaiGameResult) -> Unit, onRestart: () -> Unit, onExitToLobby: () -> Unit
 ) {
     val context = LocalContext.current
     val engine = remember(sessionKey, chart) { SekaiGameplayEngine(chart, audioOffsetMs) }
+    DisposableEffect(engine) {
+        // текущая партия видна снаружи: проверке нужно заглянуть в её движок
+        SekaiSession.engine = engine
+        onDispose { if (SekaiSession.engine === engine) SekaiSession.engine = null }
+    }
+    val haptic = LocalHapticFeedback.current
     var isPaused by remember(sessionKey) { mutableStateOf(false) }
     var songFinished by remember(sessionKey) { mutableStateOf(false) }
 
@@ -690,7 +751,7 @@ private fun SekaiGameplayView(
         }
     }
 
-    BackHandler(enabled = !songFinished) {
+    fun togglePause() {
         isPaused = !isPaused
         if (isPaused) { audioPlayer.pause(); engine.clearPressedLanes() }
         else if (audioStarted) {
@@ -698,6 +759,8 @@ private fun SekaiGameplayView(
             audioPlayer.play()
         }
     }
+
+    BackHandler(enabled = !songFinished) { togglePause() }
 
     LaunchedEffect(songFinished) {
         if (songFinished) onFinish(engine.buildResult(context, track))
@@ -778,7 +841,33 @@ private fun SekaiGameplayView(
     val primaryColor = sekaiPalette.accent
     val bgColor = MaterialTheme.colorScheme.background
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys(onReleaseAll = { engine.clearPressedLanes() }) { event ->
+                val lane = laneKeys.indexOf(event.key)
+                when {
+                    lane >= 0 -> {
+                        if (!isPaused && !songFinished) {
+                            if (event.type == KeyEventType.KeyDown) {
+                                val hit = engine.onLaneDown(lane, SystemClock.elapsedRealtime())
+                                if (hit != null && hit != HitJudgment.MISS) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            } else if (event.type == KeyEventType.KeyUp) {
+                                engine.onLaneUp(lane, SystemClock.elapsedRealtime())
+                            }
+                        }
+                        true
+                    }
+                    event.pressed(Key.P) -> {
+                        if (!songFinished) togglePause()
+                        true
+                    }
+                    else -> false
+                }
+            }
+    ) {
         AsyncImage(track.albumArtUri, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().graphicsLayer { alpha = 0.22f })
         Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(bgColor.copy(alpha = 0.88f), bgColor.copy(alpha = 0.72f), bgColor.copy(alpha = 0.94f)))))
 
@@ -792,6 +881,11 @@ private fun SekaiGameplayView(
             difficulty = chart.difficulty,
             hud = hudSnapshot,
             primaryColor = primaryColor,
+            keyHints = if (AppPlatform.current.handlesGameKeys) {
+                laneKeys.mapIndexed { lane, key -> keyLabel(key) to "дорожка ${lane + 1}" } + ("P" to "пауза")
+            } else {
+                emptyList()
+            },
             onPauseClick = {
                 isPaused = true; audioPlayer.pause(); engine.clearPressedLanes()
             },
@@ -1064,6 +1158,7 @@ private fun SekaiHudOverlay(
     difficulty: SekaiDifficulty,
     hud: SekaiHudSnapshot,
     primaryColor: Color,
+    keyHints: List<Pair<String, String>> = emptyList(),
     onPauseClick: () -> Unit,
     onRestartClick: () -> Unit
 ) {
@@ -1100,6 +1195,14 @@ private fun SekaiHudOverlay(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(trackTitle, style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${difficulty.title} • 4K", style = MaterialTheme.typography.labelSmall, color = difficulty.badgeColor)
+                    if (keyHints.isNotEmpty()) {
+                        GameKeyHints(
+                            hints = keyHints,
+                            capColor = Color.Black.copy(alpha = 0.40f),
+                            borderColor = Color.White.copy(alpha = 0.22f),
+                            textColor = Color.White.copy(alpha = 0.72f)
+                        )
+                    }
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(hud.score.toString().padStart(7, '0'), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
@@ -1167,6 +1270,23 @@ private fun DrawScope.drawNoteCap(
     if (xR > xL) {
         drawLine(Color.White.copy(alpha = 0.85f), Offset(xL, midY), Offset(xR, midY), (1.2f + proj * 1.5f).dp.toPx(), StrokeCap.Round)
     }
+}
+
+/** Клавиша дорожки в лобби: клик запускает переназначение. */
+@Composable
+private fun SekaiKeyChip(label: String, waiting: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Text(
+        text = if (waiting) "…" else label,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        color = if (waiting) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (waiting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    )
 }
 
 @Composable

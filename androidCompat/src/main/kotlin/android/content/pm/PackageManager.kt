@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.VersionedPackage
 import com.myplayer.app.compat.AndroidCompatEnv
+import java.io.File
 
 /** Desktop-реализация android.content.pm.PackageInfo. */
 class PackageInfo {
@@ -47,10 +48,10 @@ class PackageManager private constructor() {
 
         /** Версия приложения, которую выставляет десктопный запуск (аналог versionName/versionCode). */
         @Volatile
-        var appVersionName: String = "2.8"
+        var appVersionName: String = "2.9"
 
         @Volatile
-        var appVersionCode: Long = 28L
+        var appVersionCode: Long = 29L
 
         val instance: PackageManager by lazy { PackageManager() }
     }
@@ -59,7 +60,39 @@ class PackageManager private constructor() {
         packageName = AndroidCompatEnv.packageName
         versionName = appVersionName
         versionCode = appVersionCode
+        firstInstallTime = firstInstallTime()
+        lastUpdateTime = appUpdateTime()
     }
+
+    @Volatile
+    private var cachedInstallTime: Long = 0L
+
+    /**
+     * Время «установки» приложения, мс. На Android его выдаёт система, и общий код по нему
+     * узнаёт повторную установку (после сброса данных снова показывается онбординг). На Desktop
+     * это время создания метки в каталоге данных: она не меняется при обновлении приложения
+     * и исчезает вместе с данными.
+     */
+    private fun firstInstallTime(): Long = synchronized(this) {
+        cachedInstallTime.takeIf { it > 0L }?.let { return@synchronized it }
+        val marker = File(AndroidCompatEnv.appDir, INSTALL_MARKER)
+        val stored = runCatching { if (marker.isFile) marker.readText().trim().toLong() else 0L }.getOrDefault(0L)
+        val value = stored.takeIf { it > 0L } ?: System.currentTimeMillis().also { now ->
+            runCatching {
+                marker.parentFile?.mkdirs()
+                marker.writeText(now.toString())
+            }
+        }
+        cachedInstallTime = value
+        value
+    }
+
+    /** Время последнего обновления — время сборки кода приложения (файла с этим классом). */
+    private fun appUpdateTime(): Long = runCatching {
+        File(PackageManager::class.java.protectionDomain.codeSource.location.toURI()).lastModified()
+    }.getOrDefault(0L).takeIf { it > 0L } ?: cachedInstallTime
+
+    private val INSTALL_MARKER = ".installed"
 
     fun getPackageInfo(packageName: String?, flags: Int): PackageInfo = packageInfo()
 

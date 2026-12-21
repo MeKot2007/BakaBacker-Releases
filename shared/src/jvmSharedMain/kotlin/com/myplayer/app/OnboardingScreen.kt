@@ -39,7 +39,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -197,6 +196,8 @@ fun OnboardingScreen(
     onFinished: () -> Unit
 ) {
     val context = LocalContext.current
+    // на Desktop вместо разрешений Android — настройка самой платформы
+    val setupOnboarding = AppPlatform.current.hasSetupOnboarding
     var step by remember { mutableIntStateOf(0) }
     var snapshot by remember { mutableStateOf(checkAllOnboardingPermissions(context)) }
     var showAudioSettingsHint by remember { mutableStateOf(false) }
@@ -327,7 +328,9 @@ fun OnboardingScreen(
             ) { currentStep ->
                 when (currentStep) {
                     0 -> OnboardingWelcomeStep()
-                    1 -> OnboardingPermissionsStep(
+                    1 -> if (setupOnboarding) {
+                        AppPlatform.current.onboardingSetupStep()
+                    } else OnboardingPermissionsStep(
                         snapshot = snapshot,
                         showAudioSettingsHint = showAudioSettingsHint,
                         onGrantAllBasic = {
@@ -409,7 +412,7 @@ fun OnboardingScreen(
                         }
                         Button(
                             onClick = {
-                                if (snapshot.audioGranted) {
+                                if (setupOnboarding || snapshot.audioGranted) {
                                     step = 2
                                 } else {
                                     singlePermLauncher.launch(currentAudioPermission())
@@ -421,7 +424,7 @@ fun OnboardingScreen(
                             shape = RoundedCornerShape(16.dp)
                         ) {
                             Text(
-                                text = if (snapshot.audioGranted) "Далее" else "Выдать доступ к музыке",
+                                text = if (setupOnboarding || snapshot.audioGranted) "Далее" else "Выдать доступ к музыке",
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -699,7 +702,7 @@ private fun OnboardingPermissionsStep(
 }
 
 @Composable
-private fun OnboardingSectionHeader(title: String) {
+internal fun OnboardingSectionHeader(title: String) {
     Text(
         text = title,
         style = MaterialTheme.typography.labelLarge,

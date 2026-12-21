@@ -68,7 +68,14 @@ object OnlineServerConfig {
     private const val KEY_SERVER_ADDR = "server_address"
     private const val KEY_PLAYER_NAME = "player_name"
 
-    fun getServerAddress(context: Context): String = DEFAULT_SERVER_ADDRESS
+    /**
+     * Адрес сервера. Зафиксирован владельцем; подменяется только проверками, которые поднимают
+     * заглушку на 127.0.0.1 и не должны трогать настоящий сервер.
+     */
+    @Volatile
+    internal var serverAddress: String = DEFAULT_SERVER_ADDRESS
+
+    fun getServerAddress(context: Context): String = serverAddress
 
     fun saveServerAddress(context: Context, raw: String): String = DEFAULT_SERVER_ADDRESS
 
@@ -79,6 +86,7 @@ object OnlineServerConfig {
         return prefs.getString(KEY_PLAYER_NAME, null)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+            ?: AppPlatform.bridge?.defaultPlayerName()?.takeIf { it.isNotBlank() }
             ?: Build.MODEL.trim().take(16).ifEmpty { "Игрок" }
     }
 

@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -30,6 +29,10 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -46,12 +49,12 @@ private val spSuits = listOf("♠", "♥", "♣", "♦")
 private val spRanks = listOf("A","2","3","4","5","6","7","8","9","10","J","Q","K")
 private val spModes = listOf(1,2,4)
 private fun spMode(n: Int) = if (n == 1) "1 масть" else "$n масти"
-private enum class SpPhase { READY, RUNNING, PAUSED, WON, BLOCKED }
-private data class SpPick(val pile: Int, val index: Int)
-private data class SpMove(val pick: SpPick, val dest: Int)
+internal enum class SpPhase { READY, RUNNING, PAUSED, WON, BLOCKED }
+internal data class SpPick(val pile: Int, val index: Int)
+internal data class SpMove(val pick: SpPick, val dest: Int)
 
 // Identity is unique even in single-suit games. Rank 0 is an ace, rank 12 a king.
-private class SpBoard(
+internal class SpBoard(
     val count: Int,
     val piles: Array<List<Int>>,
     val hidden: IntArray,
@@ -149,7 +152,7 @@ private fun spDeal(count: Int, deck: List<Int> = (0..103).shuffled()): SpBoard {
         IntArray(10) { cols[it].lastIndex },deck.drop(54),emptyList(),0)
 }
 
-private class SpGame(val records: IntArray, mode: Int, large: Boolean) {
+internal class SpGame(val records: IntArray, mode: Int, large: Boolean) {
     var count by mutableIntStateOf(if (mode in spModes) mode else 1)
     var zoom by mutableStateOf(large)
     var phase by mutableStateOf(SpPhase.READY)
@@ -334,6 +337,17 @@ private fun spPalette(
     return SpColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущая партия и геометрия карт: проверке нужно заглянуть в игру снаружи. */
+internal object SpiderSession {
+    @Volatile
+    var game: SpGame? = null
+    /** Центр видимой полосы карты и левый верхний угол полотна — для мыши в проверках. */
+    @Volatile
+    var centreOf: ((SpPick) -> Offset)? = null
+    @Volatile
+    var originInRoot: Offset? = null
+}
+
 @Composable
 fun CommunitySpiderScreen(
     currentTrack: AudioTrack?,
@@ -353,6 +367,16 @@ fun CommunitySpiderScreen(
     val game = remember(prefs) {
         SpGame(IntArray(5) { prefs.getInt("best_$it", 0) },
             prefs.getInt("suits", 1), prefs.getBoolean("zoom", false))
+    }
+    DisposableEffect(game) {
+        SpiderSession.game = game
+        onDispose { if (SpiderSession.game === game) SpiderSession.game = null }
+    }
+    DisposableEffect(game) {
+        onDispose {
+            SpiderSession.centreOf = null
+            SpiderSession.originInRoot = null
+        }
     }
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
@@ -411,7 +435,26 @@ fun CommunitySpiderScreen(
         disabledContainerColor = colors.ink.copy(alpha = .12f),
         disabledContentColor = colors.ink.copy(alpha = .55f)
     )
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys { event ->
+                when {
+                    event.pressed(Key.Enter) && game.phase != SpPhase.RUNNING -> {
+                        tap()
+                        when {
+                            game.phase == SpPhase.PAUSED -> game.phase = SpPhase.RUNNING
+                            game.phase == SpPhase.BLOCKED -> game.undo()
+                            else -> game.menu()
+                        }
+                        save()
+                        true
+                    }
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         AdaptiveGameScaffold(
             playfieldAspectRatio = null,
             contentPadding = PaddingValues(horizontal = 10.dp),
@@ -562,7 +605,9 @@ fun CommunitySpiderScreen(
                     }
                 }
                 SpCards(game, colors, Modifier.fillMaxSize().padding(4.dp)
-                    .onSizeChanged { canZoom = it.height > it.width * .85f }.then(controls))
+                    .onSizeChanged { canZoom = it.height > it.width * .85f }.then(controls)
+                    .onGloballyPositioned { SpiderSession.originInRoot = it.positionInRoot() }
+                    .testTag("spider-board"))
                 if (!running) {
                     Column(Modifier.padding(10.dp).widthIn(max = 350.dp)
                         .chromaticSplitShape(enabled = isGlitch, shape = keyShape)
@@ -689,6 +734,13 @@ private fun SpCards(game: SpGame, c: SpColors, modifier: Modifier) {
     Canvas(modifier) {
         if (size.minDimension <= 0f) return@Canvas
         val l = SpLayout(size.width,size.height,b,game.zoom)
+        // центры карт в координатах полотна: у прикрытой карты это центр её видимой полосы
+        SpiderSession.centreOf = { pick ->
+            val at = l.pos(pick)
+            val shown = if (pick.index < b.piles[pick.pile].lastIndex)
+                l.pos(SpPick(pick.pile,pick.index+1)).y - at.y else l.h
+            at + Offset(l.w,shown) * .5f
+        }
         val w = l.w
         val h = l.h
         val dim = Size(w,h)

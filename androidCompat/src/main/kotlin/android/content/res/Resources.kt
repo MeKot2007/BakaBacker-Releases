@@ -95,6 +95,9 @@ class Resources private constructor() {
     @Throws(NotFoundException::class)
     fun openRawResource(id: Int): InputStream = DesktopResources.open(id) ?: missing(id)
 
+    /** Значок приложения (mipmap либо drawable) в PNG; null — ресурс не читается. */
+    fun iconPng(id: Int): ByteArray? = DesktopResources.iconPng(id)
+
     @Throws(NotFoundException::class)
     fun openRawResourceFd(id: Int): AssetFileDescriptor = DesktopResources.openFd(id) ?: missing(id)
 

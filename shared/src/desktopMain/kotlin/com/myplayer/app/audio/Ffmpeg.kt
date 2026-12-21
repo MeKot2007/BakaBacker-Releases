@@ -7,6 +7,7 @@ import org.bytedeco.ffmpeg.presets.avcodec as avcodecPreset
 import org.bytedeco.ffmpeg.presets.avformat as avformatPreset
 import org.bytedeco.ffmpeg.presets.avutil as avutilPreset
 import org.bytedeco.ffmpeg.presets.swresample as swresamplePreset
+import org.bytedeco.ffmpeg.presets.swscale as swscalePreset
 
 /**
  * FFmpeg (сборка JavaCPP): загрузка нативных библиотек и небольшие помощники.
@@ -17,6 +18,9 @@ internal object Ffmpeg {
 
     @Volatile
     private var loaded = false
+
+    @Volatile
+    private var scalerLoaded = false
 
     /** Загружает нативные библиотеки один раз за процесс. */
     @Synchronized
@@ -29,6 +33,15 @@ internal object Ffmpeg {
         Loader.load(avformatPreset::class.java)
         Loader.load(swresamplePreset::class.java)
         loaded = true
+    }
+
+    /** Загружает libswscale (масштабирование кадров видео) — отдельно: звуку она не нужна. */
+    @Synchronized
+    fun ensureScalerLoaded() {
+        ensureLoaded()
+        if (scalerLoaded) return
+        Loader.load(swscalePreset::class.java)
+        scalerLoaded = true
     }
 
     /** Текст ошибки FFmpeg по её коду. */

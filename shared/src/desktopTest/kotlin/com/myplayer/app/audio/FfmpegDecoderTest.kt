@@ -153,6 +153,26 @@ class FfmpegDecoderTest {
     }
 
     @Test
+    fun `resampling changes the output rate and keeps about one second`() {
+        FfmpegDecoder.open(FileMediaInput(fixture("tone_s32.wav"))).use { decoder ->
+            decoder.setOutputSampleRate(48_000)
+            assertEquals(48_000, decoder.sampleRate)
+            assertTrue(decoder.resampling)
+            val (decoded, buffer) = decodeAll(decoder)
+            assertTrue(abs(decoded - 48_000) < 60, "кадры: $decoded")
+            val rms = rmsOf(decoder, buffer, decoded * decoder.frameBytes)
+            assertTrue(rms in 0.005..0.7, "уровень $rms")
+        }
+        // та же частота: ресемплирования нет, кадры те же
+        FfmpegDecoder.open(FileMediaInput(fixture("tone_s32.wav"))).use { decoder ->
+            decoder.setOutputSampleRate(44_100)
+            assertFalse(decoder.resampling)
+            val (decoded, _) = decodeAll(decoder)
+            assertEquals(44_100, decoded)
+        }
+    }
+
+    @Test
     fun `garbage input fails with IOException`() {
         val garbage = MemoryMediaInput(ByteArray(4096) { (it * 31).toByte() })
         assertFailsWith<IOException> { FfmpegDecoder.open(garbage) }

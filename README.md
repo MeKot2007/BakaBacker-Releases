@@ -157,8 +157,21 @@
    # Юнит-тесты
    ./gradlew :androidCompat:test :shared:desktopTest
    ./gradlew :app:testDebugUnitTest
+
+   # Все тесты Desktop-порта: общий модуль + слой совместимости
+   ./gradlew :desktopApp:check
    ```
-   > В `gradle.properties` по умолчанию включён флаг `skipNativeAudio=true`, чтобы проект собирался без установленного C++ компилятора (MSVC / clang++ / ALSA headers). Для сборки нативного WASAPI/ALSA моста передайте `-PskipNativeAudio=false`.
+   > Нативный аудиомост (WASAPI / ALSA) собирается только для запуска и упаковки Desktop-версии (`:desktopApp:run`, `createDistributable`, `package*`): синхронизация в IDE, сборка APK и тесты его не трогают. Без компилятора C++ мост пропускается с предупреждением (звук идёт через Java Sound), а упаковка без него считается неудавшейся. `-PskipNativeAudio=true` не собирает его никогда.
+
+### Сборка под Windows и Linux (Desktop)
+   ```bash
+   # Запустить настольную версию из исходников
+   ./gradlew :desktopApp:run
+
+   # Установщик для текущей системы (.msi/.exe на Windows, .deb/.AppImage на Linux)
+   ./gradlew :desktopApp:packageDistributionForCurrentOS
+   ```
+   Требования, форматы, тесты и матрица паритета с Android — в [DESKTOP_PORT.md](DESKTOP_PORT.md).
 
 ---
 

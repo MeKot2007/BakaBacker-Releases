@@ -1,22 +1,20 @@
 package com.myplayer.app.compat
 
 import android.util.Log
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 
 /**
  * Диспетчер системной кнопки «Назад» для Desktop (аналог androidx.activity.OnBackPressedDispatcher).
  *
  * androidx.activity.compose.BackHandler регистрирует колбэки здесь; последний добавленный включённый
- * колбэк имеет приоритет. Хост вызывает [dispatchBack] по клавише Esc:
+ * колбэк имеет приоритет. Клавиша Esc приходит через [ComposeBackBridge] — обработчик в диспетчере
+ * окна Compose, где подписаны и диалоги с меню (открытые позже, они стоят «выше»). Программно
+ * «назад» доставляется напрямую:
  *
  * ```
- * Window(
- *     onKeyEvent = { event ->
- *         if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
- *             DesktopBackDispatcher.dispatchBack()
- *         } else false
- *     },
- *     ...
- * )
+ * DesktopBackDispatcher.dispatchBack()
  * ```
  *
  * Если ни один включённый колбэк не обработал нажатие, [dispatchBack] возвращает false —
@@ -29,7 +27,10 @@ object DesktopBackDispatcher {
         @Volatile
         var isEnabled: Boolean = enabled
             set(value) {
-                synchronized(DispatcherLock) { field = value }
+                synchronized(DispatcherLock) {
+                    field = value
+                    refreshEnabled()
+                }
             }
             get() = synchronized(DispatcherLock) { field }
     }
@@ -38,16 +39,31 @@ object DesktopBackDispatcher {
     private val callbacks = ArrayList<Callback>()
     private var nextId = 0L
 
+    /** Есть ли включённые колбэки — состояние Compose: мост включается и выключается вместе с ними. */
+    private val enabledState: MutableState<Boolean> = mutableStateOf(false)
+
+    /** Доступное для композиции «есть ли включённые колбэки». */
+    val hasEnabledCallbacksState: State<Boolean> get() = enabledState
+
+    // вызывается под DispatcherLock
+    private fun refreshEnabled() {
+        enabledState.value = callbacks.any { it.isEnabled }
+    }
+
     /** Добавить колбэк в конец стека (наивысший приоритет у последнего добавленного). */
     fun addCallback(enabled: Boolean = true, onBack: () -> Unit): Callback = synchronized(DispatcherLock) {
         val callback = Callback(nextId++, enabled, onBack)
         callbacks.add(callback)
+        refreshEnabled()
         callback
     }
 
     /** Убрать колбэк из стека. */
     fun removeCallback(callback: Callback) {
-        synchronized(DispatcherLock) { callbacks.removeAll { it === callback } }
+        synchronized(DispatcherLock) {
+            callbacks.removeAll { it === callback }
+            refreshEnabled()
+        }
     }
 
     /**
@@ -70,6 +86,9 @@ object DesktopBackDispatcher {
 
     /** Для тестов: очистить весь стек. */
     fun clear() {
-        synchronized(DispatcherLock) { callbacks.clear() }
+        synchronized(DispatcherLock) {
+            callbacks.clear()
+            refreshEnabled()
+        }
     }
 }

@@ -19,6 +19,7 @@ composeMaterialIcons = "1.7.3"
 coroutines = "1.9.0"
 orgJson = "20260814"
 javacpp = "1.5.14"
+jna = "5.19.1"
 ffmpeg = "8.1.2-1.5.14"
 slf4j = "2.0.20"
 
@@ -46,6 +47,12 @@ compose-foundation = { group = "org.jetbrains.compose.foundation", name = "found
 compose-material3 = { group = "org.jetbrains.compose.material3", name = "material3", version.ref = "composeMaterial3" }
 compose-material-icons-extended = { group = "org.jetbrains.compose.material", name = "material-icons-extended", version.ref = "composeMaterialIcons" }
 compose-animation = { group = "org.jetbrains.compose.animation", name = "animation", version.ref = "composeMultiplatform" }
+# BackHandler Desktop: обработчик «назад» в диспетчере окна — там же, где диалоги и меню Compose принимают Esc
+compose-ui-backhandler = { group = "org.jetbrains.compose.ui", name = "ui-backhandler", version.ref = "composeMultiplatform" }
+# 1.0.2 — та же версия navigationevent, на которой собран ui-desktop 1.10.2
+androidx-navigationevent = { group = "androidx.navigationevent", name = "navigationevent", version = "1.0.2" }
+# DPAPI (защита токенов стримингов учётной записью Windows) — вызывается только на Windows
+jna-platform = { group = "net.java.dev.jna", name = "jna-platform", version.ref = "jna" }
 kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-swing = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-swing", version.ref = "coroutines" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }

@@ -69,6 +69,9 @@ object PreventSleep {
         listener?.invoke()
     }
 
+    /** Держит ли кто-нибудь WakeLock сейчас — десктопное приложение решает, запрещать ли системе спать. */
+    fun isActive(): Boolean = tags.isNotEmpty()
+
     val shouldKeepAwake: Boolean
         get() = tags.isNotEmpty()
 }

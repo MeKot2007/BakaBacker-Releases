@@ -65,6 +65,34 @@ object ActivityResultContracts {
             if (resultCode == Activity.RESULT_OK) intent?.data else null
     }
 
+    /**
+     * Выбор одного документа по списку mime-типов (например, аудио вместе с текстом).
+     * На Desktop фильтр диалога строится по типам: один тип — как у GetContent, несколько — любой файл.
+     */
+    class OpenDocument : ActivityResultContract<Array<String>, Uri?>() {
+        override fun createIntent(context: Context, input: Array<String>): Intent =
+            Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .setType(input.singleOrNull() ?: "*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, input)
+
+        override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
+            if (resultCode == Activity.RESULT_OK) intent?.data else null
+    }
+
+    /**
+     * «Сохранить как» (SAF): вход — подсказанное имя файла, результат — URI созданного документа.
+     * На Desktop открывает диалог записи (см. com.myplayer.app.compat.DesktopActivityResultRegistry).
+     */
+    class CreateDocument(private val mimeType: String) : ActivityResultContract<String, Uri?>() {
+        override fun createIntent(context: Context, input: String): Intent =
+            Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .setType(mimeType)
+                .putExtra(Intent.EXTRA_TITLE, input)
+
+        override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
+            if (resultCode == Activity.RESULT_OK) intent?.data else null
+    }
+
     /** Запуск произвольного Intent'а за результатом: результат — ActivityResult(resultCode, intent). */
     class StartActivityForResult : ActivityResultContract<Intent, ActivityResult>() {
         override fun createIntent(context: Context, input: Intent): Intent = input

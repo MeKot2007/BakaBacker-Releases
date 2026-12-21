@@ -40,24 +40,36 @@ internal class MediaSource(val hint: String?, private val reader: () -> ByteArra
             return MediaSource(file.name) { file.readBytes() }
         }
 
-        fun fromFd(fd: FileDescriptor, offset: Long, length: Long): MediaSource = MediaSource(null) {
-            FileInputStream(fd).use { fis ->
-                runCatching { fis.channel.position(offset.coerceAtLeast(0)) }
-                val budget = if (length <= 0) Long.MAX_VALUE else length
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(65536)
-                while (out.size() < budget) {
-                    val want = minOf(buf.size.toLong(), budget - out.size()).toInt()
-                    val n = fis.read(buf, 0, want)
-                    if (n < 0) break
-                    out.write(buf, 0, n)
+        /**
+         * Как и на Android, вызывающий вправе закрыть дескриптор сразу после setDataSource,
+         * поэтому содержимое читается здесь, а не при prepare().
+         */
+        fun fromFd(fd: FileDescriptor, offset: Long, length: Long): MediaSource {
+            val bytes = runCatching {
+                FileInputStream(fd).use { fis ->
+                    runCatching { fis.channel.position(offset.coerceAtLeast(0)) }
+                    val budget = if (length <= 0) Long.MAX_VALUE else length
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(65536)
+                    while (out.size() < budget) {
+                        val want = minOf(buf.size.toLong(), budget - out.size()).toInt()
+                        val n = fis.read(buf, 0, want)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
                 }
-                out.toByteArray()
-            }
+            }.onFailure { Log.w(TAG, "Дескриптор источника недоступен: $it") }
+                .getOrNull()
+            return MediaSource(null) { bytes }
         }
 
-        fun fromAssetFd(afd: AssetFileDescriptor): MediaSource? = MediaSource(null) {
-            afd.createInputStream()?.use { it.readBytes() }
+        /** Содержимое читается сразу: дескриптор [afd] вызывающий закрывает следом. */
+        fun fromAssetFd(afd: AssetFileDescriptor): MediaSource {
+            val bytes = runCatching { afd.createInputStream()?.use { it.readBytes() } }
+                .onFailure { Log.w(TAG, "Источник «${afd}» недоступен: $it") }
+                .getOrNull()
+            return MediaSource(null) { bytes }
         }
 
         fun fromUri(context: Context?, uri: Uri?): MediaSource? {

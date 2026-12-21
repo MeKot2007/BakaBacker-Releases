@@ -151,12 +151,14 @@ internal class FileSharedPreferences(private val file: File) : SharedPreferences
     companion object {
         private val REMOVE = Any()
 
-        // Один экземпляр на файл (как на Android): правки через любой Context видны всем читателям
+        // Один экземпляр на файл (как на Android): правки через любой Context видны всем читателям.
+        // Ключ — путь файла, а не имя: при смене каталога данных (проверки) то же имя открывает другой файл.
         private val instances = java.util.concurrent.ConcurrentHashMap<String, FileSharedPreferences>()
         private val writers = HashMap<String, Any>()
 
-        fun get(name: String): SharedPreferences = instances.getOrPut(name) {
-            FileSharedPreferences(File(AndroidCompatEnv.sharedPrefsDir, "$name.xml"))
+        fun get(name: String): SharedPreferences {
+            val file = File(AndroidCompatEnv.sharedPrefsDir, "$name.xml")
+            return instances.getOrPut(file.path) { FileSharedPreferences(file) }
         }
 
         private fun writeToDisk(file: File, current: Map<String, Any?>) {

@@ -147,6 +147,18 @@ class Uri private constructor(
         return out
     }
 
+    /** Имена параметров запроса в порядке следования; повторяющиеся входят один раз. */
+    @get:JvmName("getQueryParameterNames")
+    val queryParameterNames: Set<String>
+        get() {
+            val q = parsed.query?.raw ?: return emptySet()
+            val out = LinkedHashSet<String>()
+            for (pair in q.split('&')) {
+                parseQueryPair(pair)?.let { (k, _) -> out += k }
+            }
+            return out
+        }
+
     private fun parseQueryPair(pair: String): Pair<String, String>? {
         if (pair.isEmpty()) return null
         val eq = pair.indexOf('=')
@@ -210,7 +222,8 @@ class Uri private constructor(
             if (newSegment == null) return@apply
             val base = encodedPath ?: ""
             encodedPath = when {
-                base.isEmpty() -> newSegment
+                // путь всегда начинается с «/», иначе первый сегмент прилипнет к авторитету
+                base.isEmpty() -> "/$newSegment"
                 base.endsWith("/") -> base + newSegment
                 else -> "$base/$newSegment"
             }

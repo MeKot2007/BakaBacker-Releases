@@ -248,6 +248,18 @@ class NamelessDeityEngine(
     private val random: Random = Random(System.nanoTime())
 ) {
     companion object {
+        /** Клавиатура и мышь (Desktop): скорости в долях ширины арены в секунду. */
+        const val KEY_MOVE_SPEED = 0.62f
+        const val KEY_DASH_SPEED = 2.4f
+        const val KEY_DASH_DURATION_SEC = 0.14f
+        const val KEY_DASH_COOLDOWN_SEC = 1.1f
+        const val KEY_DASH_GRACE_SEC = 0.22f
+        /** Выстрел взгляда: темп, скорость и урон в процентах здоровья божества. */
+        const val GAZE_FIRE_INTERVAL_SEC = 0.18f
+        const val GAZE_SPEED = 1.3f
+        const val GAZE_DAMAGE = 0.6f
+        const val GAZE_HIT_RADIUS = 0.11f
+
         val PHASE_1_CYCLE = listOf(
             NamelessAIType.ARCING_EYE_STARBURSTS,
             NamelessAIType.CONJURE_EXPLODING_STARS,
@@ -943,6 +955,117 @@ class NamelessDeityEngine(
         playerY = (playerY + dyNorm).coerceIn(0.14f, 0.93f)
     }
 
+    // ---- Клавиатура и мышь (Desktop) ----
+
+    /** Выстрел взгляда: летит от игрока к курсору и ранит божество, пока то на арене. */
+    class GazeShot(var x: Float, var y: Float, val vx: Float, val vy: Float, var life: Float)
+
+    /** Направление движения клавишами (нормированный вектор) и угол прицела к курсору, радианы. */
+    var moveInputX = 0f
+        private set
+    var moveInputY = 0f
+        private set
+    var aimAngle = 0f
+        private set
+    var firing = false
+        private set
+    val gazeShots = ArrayList<GazeShot>(16)
+    var dashTimer = 0f
+        private set
+    var dashCooldownTimer = 0f
+        private set
+    private var gazeFireCooldown = 0f
+    private var dashDirX = 0f
+    private var dashDirY = 0f
+
+    /** Куда идти клавишами: вектор нормируется, нули — стоять. */
+    fun setMoveInput(dx: Float, dy: Float) {
+        val len = sqrt(dx * dx + dy * dy)
+        if (len < 0.001f) {
+            moveInputX = 0f
+            moveInputY = 0f
+        } else {
+            moveInputX = dx / len
+            moveInputY = dy / len
+        }
+    }
+
+    /** Куда смотрит игрок: угол от игрока к курсору, радианы. */
+    fun setAimAngle(angle: Float) {
+        aimAngle = angle
+    }
+
+    /** ЛКМ жата — взгляд стреляет в такт, пока кнопку держат. */
+    fun setFiring(value: Boolean) {
+        firing = value
+    }
+
+    /** Рывок в сторону движения, а стоя — к курсору; на время рывка игрок неуязвим. */
+    fun triggerDash(): Boolean {
+        if (status != BattlePhaseStatus.PLAYING || fakeCrashTimer > 0f) return false
+        if (dashTimer > 0f || dashCooldownTimer > 0f) return false
+        if (moveInputX != 0f || moveInputY != 0f) {
+            dashDirX = moveInputX
+            dashDirY = moveInputY
+        } else {
+            dashDirX = cos(aimAngle)
+            dashDirY = sin(aimAngle)
+        }
+        dashTimer = KEY_DASH_DURATION_SEC
+        dashCooldownTimer = KEY_DASH_COOLDOWN_SEC
+        invulnTimer = max(invulnTimer, KEY_DASH_GRACE_SEC)
+        spawnBurst(playerX, playerY, 10, colorKind = 1)
+        return true
+    }
+
+    /** Игра не идёт — клавиши и выстрелы не висят над паузой. */
+    private fun resetDirectControl() {
+        moveInputX = 0f
+        moveInputY = 0f
+        firing = false
+        dashTimer = 0f
+        gazeShots.clear()
+    }
+
+    /** Божество на арене (не растворилось и не ушло вглубь) — по нему можно попасть. */
+    private fun bossIsOnStage(): Boolean = bossOpacity >= 0.30f && bossZPosition < 2.2f
+
+    /** Движение, рывок и выстрелы взгляда; пока экран ничего не передавал, здесь нули — как с пальцем. */
+    private fun updateDirectControl(dt: Float, events: MutableList<EngineEvent>) {
+        dashCooldownTimer = max(0f, dashCooldownTimer - dt)
+        if (dashTimer > 0f) {
+            dashTimer = max(0f, dashTimer - dt)
+            moveBy(dashDirX * KEY_DASH_SPEED * dt, dashDirY * KEY_DASH_SPEED * dt)
+        } else if (moveInputX != 0f || moveInputY != 0f) {
+            moveBy(moveInputX * KEY_MOVE_SPEED * dt, moveInputY * KEY_MOVE_SPEED * dt)
+        }
+
+        gazeFireCooldown = max(0f, gazeFireCooldown - dt)
+        if (firing && gazeFireCooldown == 0f) {
+            gazeFireCooldown = GAZE_FIRE_INTERVAL_SEC
+            gazeShots.add(GazeShot(playerX, playerY, cos(aimAngle) * GAZE_SPEED, sin(aimAngle) * GAZE_SPEED, 2f))
+        }
+
+        for (i in gazeShots.indices.reversed()) {
+            val shot = gazeShots[i]
+            shot.x += shot.vx * dt
+            shot.y += shot.vy * dt
+            shot.life -= dt
+            val hitBoss = shot.life > 0f && bossIsOnStage() &&
+                aspectDist(shot.x, shot.y, bossX, bossY) <= GAZE_HIT_RADIUS
+            val gone = shot.life <= 0f || shot.x < -0.08f || shot.x > 1.08f || shot.y < -0.08f || shot.y > 1.08f
+            if (!hitBoss && !gone) continue
+            gazeShots.removeAt(i)
+            if (!hitBoss) continue
+            spawnBurst(shot.x, shot.y, 5, colorKind = 1)
+            events.addAll(damageBoss(GAZE_DAMAGE, label = "-${GAZE_DAMAGE}%"))
+            if (status != BattlePhaseStatus.PLAYING) {
+                gazeShots.clear()
+                return
+            }
+        }
+    }
+
     private fun updateWingGeometry() {
         val (ang, sq) = evaluateNamelessWingCurves(wingPhase)
         wingAngleDeg = ang
@@ -1023,6 +1146,7 @@ class NamelessDeityEngine(
         val dt = rawDt.coerceIn(0f, 0.05f)
         aspectRatio = arenaAspectRatio.coerceIn(1.1f, 2.6f)
         val events = ArrayList<EngineEvent>(6)
+        if (status != BattlePhaseStatus.PLAYING) resetDirectControl()
 
         if (status == BattlePhaseStatus.MENU) {
             elapsedSec += dt
@@ -1104,6 +1228,8 @@ class NamelessDeityEngine(
         }
 
         invulnTimer = max(0f, invulnTimer - dt)
+
+        updateDirectControl(dt, events)
 
         val oldBossX = bossX
         val oldBossY = bossY
@@ -2756,7 +2882,8 @@ class NamelessDeityEngine(
         }
     }
 
-    fun damageBoss(amount: Float): List<EngineEvent> {
+    /** [label] — текст всплывающего числа; по умолчанию целый процент, как у сфер. */
+    fun damageBoss(amount: Float, label: String? = null): List<EngineEvent> {
         if (status != BattlePhaseStatus.PLAYING) return emptyList()
         val events = ArrayList<EngineEvent>(4)
         bossHp = max(0f, bossHp - amount)
@@ -2765,7 +2892,7 @@ class NamelessDeityEngine(
             FloatingHitText(
                 x = (bossX + (random.nextFloat() - 0.5f) * 0.10f).coerceIn(0.15f, 0.85f),
                 y = (bossY - 0.05f).coerceIn(0.08f, 0.82f),
-                text = "-${max(1, amount.roundToInt())}%",
+                text = label ?: "-${max(1, amount.roundToInt())}%",
                 life = 0.85f,
                 maxLife = 0.85f
             )

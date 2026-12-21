@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -29,6 +28,10 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -45,14 +48,14 @@ private const val KL_WASTE = 11
 private const val KL_STOCK = 12
 private val klSuits = listOf("♠", "♥", "♣", "♦")
 private val klRanks = listOf("A","2","3","4","5","6","7","8","9","10","J","Q","K")
-private enum class KlPhase { READY, RUNNING, PAUSED, WON }
-private data class KlPick(val pile: Int, val index: Int)
-private data class KlMove(val pick: KlPick, val dest: Int)
+internal enum class KlPhase { READY, RUNNING, PAUSED, WON }
+internal data class KlPick(val pile: Int, val index: Int)
+internal data class KlMove(val pick: KlPick, val dest: Int)
 private val klDraw = KlMove(KlPick(KL_STOCK, 0), KL_WASTE)
 
 // Columns 0..6, foundations 7..10, waste 11, stock 12. The last card is on top.
 // Suits alternate black and red. Only the dealt columns have face-down cards.
-private class KlBoard(
+internal class KlBoard(
     val piles: Array<List<Int>>,
     val hidden: IntArray,
     val moves: Int
@@ -188,7 +191,7 @@ private fun klDeal(deck: List<Int> = (0..51).shuffled()): KlBoard {
     return KlBoard(Array(13) { cards[it].toList() }, IntArray(7) { it }, 0)
 }
 
-private class KlGame(best: Int, mode: Int) {
+internal class KlGame(best: Int, mode: Int) {
     var phase by mutableStateOf(KlPhase.READY)
     var board by mutableStateOf(klDeal())
     var count by mutableIntStateOf(if (mode == 3) 3 else 1)
@@ -382,6 +385,17 @@ private fun klPalette(
     return KlColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущая партия и геометрия карт: проверке нужно заглянуть в игру снаружи. */
+internal object KlondikeSession {
+    @Volatile
+    var game: KlGame? = null
+    /** Центр видимой полосы карты и левый верхний угол полотна — для мыши в проверках. */
+    @Volatile
+    var centreOf: ((KlPick) -> Offset)? = null
+    @Volatile
+    var originInRoot: Offset? = null
+}
+
 @Composable
 fun CommunityKlondikeScreen(
     currentTrack: AudioTrack?,
@@ -399,6 +413,16 @@ fun CommunityKlondikeScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(KL_PREFS, Context.MODE_PRIVATE) }
     val game = remember { KlGame(prefs.getInt("best", 0), prefs.getInt("draw", 1)) }
+    DisposableEffect(game) {
+        KlondikeSession.game = game
+        onDispose { if (KlondikeSession.game === game) KlondikeSession.game = null }
+    }
+    DisposableEffect(game) {
+        onDispose {
+            KlondikeSession.centreOf = null
+            KlondikeSession.originInRoot = null
+        }
+    }
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vividTheme, isGlitch) {
@@ -461,7 +485,27 @@ fun CommunityKlondikeScreen(
         disabledContainerColor = colors.ink.copy(alpha = .12f),
         disabledContentColor = colors.ink.copy(alpha = .55f)
     )
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys { event ->
+                when {
+                    // фазу читаем у движка, а не из снимка композиции: пауза может встать и между кадрами
+                    event.pressed(Key.Enter) && game.phase != KlPhase.RUNNING -> {
+                        tap()
+                        when {
+                            game.phase == KlPhase.PAUSED -> game.phase = KlPhase.RUNNING
+                            game.phase == KlPhase.READY -> game.start(game.count)
+                            else -> game.menu()
+                        }
+                        save()
+                        true
+                    }
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         AdaptiveGameScaffold(
             playfieldAspectRatio = 7.62f / 5.25f,
             contentPadding = PaddingValues(horizontal = 10.dp),
@@ -601,7 +645,9 @@ fun CommunityKlondikeScreen(
                         }
                     }
                 }
-                KlCards(game, colors, Modifier.fillMaxSize().padding(5.dp).then(controls))
+                KlCards(game, colors, Modifier.fillMaxSize().padding(5.dp).then(controls)
+                    .onGloballyPositioned { KlondikeSession.originInRoot = it.positionInRoot() }
+                    .testTag("klondike-board"))
                 if (!running) {
                     Column(Modifier.padding(12.dp).widthIn(max = 346.dp)
                         .chromaticSplitShape(enabled = isGlitch, shape = keyShape)
@@ -722,6 +768,13 @@ private fun KlCards(game: KlGame, c: KlColors, modifier: Modifier) {
     Canvas(modifier) {
         if (size.minDimension <= 0f) return@Canvas
         val l = KlLayout(size.width,size.height,b,game.count)
+        // центры карт в координатах полотна: у прикрытой карты это центр её видимой полосы
+        KlondikeSession.centreOf = { pick ->
+            val at = l.pos(pick)
+            val shown = if (pick.pile in 0..6 && pick.index < b.piles[pick.pile].lastIndex)
+                l.pos(KlPick(pick.pile,pick.index+1)).y - at.y else l.h
+            at + Offset(l.w,shown) * .5f
+        }
         val w = l.w
         val h = l.h
         val dim = Size(w,h)

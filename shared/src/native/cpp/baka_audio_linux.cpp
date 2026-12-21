@@ -149,19 +149,25 @@ int classifyKind(const std::string& pcmName, const std::string& deviceId, const 
     return KIND_INTERNAL;
 }
 
+/** Стандартные частоты, которые проверяются у устройства (для bit-perfect нужен точный список). */
+const unsigned int STANDARD_RATES[] = {8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000,
+                                       88200, 96000, 176400, 192000, 352800, 384000};
+
 /**
  * Возможности устройства: форматы, диапазон частот и каналов. Устройства-плагины
  * (default / pipewire / pulse) принимают любой формат и сами приводят его к серверу.
  * Возвращает false, если открыть устройство для опроса не удалось (занято, сервер не запущен);
- * [openError] получает код ошибки ALSA.
+ * [openError] получает код ошибки ALSA. В [rates] перечисляются через запятую стандартные
+ * частоты, которые железо принимает точно, без пересэмплирования.
  */
 bool probeCapabilities(const std::string& pcmName, int* flags, unsigned int* minRate, unsigned int* maxRate,
-                       unsigned int* minChannels, unsigned int* maxChannels, int* openError) {
+                       unsigned int* minChannels, unsigned int* maxChannels, std::string* rates, int* openError) {
     *openError = 0;
     *minRate = 8000;
     *maxRate = 384000;
     *minChannels = 1;
     *maxChannels = 2;
+    rates->clear();
     snd_pcm_t* pcm = nullptr;
     const int err = snd_pcm_open(&pcm, pcmName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
     if (err < 0 || !pcm) {
@@ -187,6 +193,11 @@ bool probeCapabilities(const std::string& pcmName, int* flags, unsigned int* min
         snd_pcm_hw_params_get_channels_max(params, &value);
         if (value > 0) *maxChannels = value;
         if ((*flags & (FLAG_S16 | FLAG_S24 | FLAG_S32 | FLAG_F32)) == 0) *flags |= FLAG_S16 | FLAG_S32 | FLAG_F32;
+        for (unsigned int rate : STANDARD_RATES) {
+            if (snd_pcm_hw_params_test_rate(pcm, params, rate, 0) != 0) continue;
+            if (!rates->empty()) *rates += ',';
+            *rates += std::to_string(rate);
+        }
     } else {
         *flags |= FLAG_S16 | FLAG_S32 | FLAG_F32;
     }
@@ -211,12 +222,14 @@ std::string joinDescription(const std::string& description) {
     return joined;
 }
 
+/** Поля записи разделены U+0001: id, name, kind, flags, minRate, maxRate, minChannels, maxChannels, rates. */
 std::string encodeDevice(const std::string& id, const std::string& name, int kind, int flags, unsigned int minRate,
-                         unsigned int maxRate, unsigned int minChannels, unsigned int maxChannels) {
+                         unsigned int maxRate, unsigned int minChannels, unsigned int maxChannels,
+                         const std::string& rates) {
     std::string entry = id;
     for (const std::string& field : {name, std::to_string(kind), std::to_string(flags), std::to_string(minRate),
                                      std::to_string(maxRate), std::to_string(minChannels),
-                                     std::to_string(maxChannels)}) {
+                                     std::to_string(maxChannels), rates}) {
         entry += FIELD_SEPARATOR;
         entry += field;
     }
@@ -256,11 +269,12 @@ void appendServerDevices(std::vector<std::string>* entries) {
             if (!label.empty()) title += " • " + label;
         }
         unsigned int minRate, maxRate, minChannels, maxChannels;
+        std::string rates;
         int openError = 0;
-        if (!probeCapabilities(name, &flags, &minRate, &maxRate, &minChannels, &maxChannels, &openError)) {
+        if (!probeCapabilities(name, &flags, &minRate, &maxRate, &minChannels, &maxChannels, &rates, &openError)) {
             flags |= FLAG_BUSY;
         }
-        entries->push_back(encodeDevice(name, title, KIND_INTERNAL, flags, minRate, maxRate, minChannels, maxChannels));
+        entries->push_back(encodeDevice(name, title, KIND_INTERNAL, flags, minRate, maxRate, minChannels, maxChannels, rates));
     }
     snd_device_name_free_hint(hints);
 }
@@ -295,12 +309,13 @@ void appendHardwareDevices(std::vector<std::string>* entries) {
 
             int flags = FLAG_DIRECT;
             unsigned int minRate, maxRate, minChannels, maxChannels;
+            std::string rates;
             int openError = 0;
-            if (!probeCapabilities(id, &flags, &minRate, &maxRate, &minChannels, &maxChannels, &openError)) {
+            if (!probeCapabilities(id, &flags, &minRate, &maxRate, &minChannels, &maxChannels, &rates, &openError)) {
                 // занят другим процессом либо приёмник не подключён (у HDMI/DP нет монитора)
                 flags |= openError == -EBUSY ? FLAG_BUSY : FLAG_UNPLUGGED;
             }
-            entries->push_back(encodeDevice(id, title, kind, flags, minRate, maxRate, minChannels, maxChannels));
+            entries->push_back(encodeDevice(id, title, kind, flags, minRate, maxRate, minChannels, maxChannels, rates));
         }
         snd_ctl_close(ctl);
     }
@@ -422,7 +437,9 @@ JNIEXPORT jlong JNICALL
 Java_com_myplayer_app_audio_NativeAudioBridge_nOpen(JNIEnv* env, jobject, jstring deviceId, jint sampleRate,
                                                     jint channels, jint format, jboolean direct, jint periodFrames,
                                                     jint bufferFrames) {
+    // пустое имя — устройство по умолчанию (обычный PCM «default»)
     std::string name = jstringToStd(env, deviceId);
+    if (name.empty()) name = "default";
     std::string error;
     const jlong handle = openStream(
         name,
@@ -437,10 +454,13 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nOpen(JNIEnv* env, jobject, jstrin
     return handle;
 }
 
-/** Блокирующая запись: число записанных кадров либо -1 (причина — в nLastError). */
+/**
+ * Блокирующая запись: возвращает число принятых кадров (может быть меньше запрошенного —
+ * устройство принимает данные периодами) либо -1 (причина — в nLastError).
+ */
 JNIEXPORT jint JNICALL
-Java_com_myplayer_app_audio_NativeAudioBridge_nWriteFully(JNIEnv* env, jobject, jlong handle, jbyteArray data,
-                                                          jint offset, jint length) {
+Java_com_myplayer_app_audio_NativeAudioBridge_nWrite(JNIEnv* env, jobject, jlong handle, jbyteArray data,
+                                                     jint offset, jint length) {
     Stream* stream = (Stream*) (intptr_t) handle;
     if (!stream) return -1;
     std::lock_guard<std::mutex> lock(stream->mutex);
@@ -455,9 +475,9 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nWriteFully(JNIEnv* env, jobject, 
     int failure = 0;
     while (done < frames) {
         const snd_pcm_sframes_t written = snd_pcm_writei(stream->pcm, src + done * frameBytes, frames - done);
-        if (written > 0) {
+        if (written >= 0) {
             done += (snd_pcm_uframes_t) written;
-            continue;
+            break;
         }
         if (written == -EPIPE || written == -ESTRPIPE) {
             // недогруз буфера (underrun) либо приостановка устройства: перезапускаем поток
@@ -474,7 +494,6 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nWriteFully(JNIEnv* env, jobject, 
             }
             continue;
         }
-        if (written == 0) continue;
         failure = (int) written;
         break;
     }

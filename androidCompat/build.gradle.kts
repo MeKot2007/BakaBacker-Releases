@@ -28,6 +28,7 @@ dependencies {
     api(libs.compose.foundation)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.swing)
+    implementation(libs.compose.ui.backhandler)
 
     // lifecycle для Desktop из тех же пакетов androidx.lifecycle.*, что и на Android
     api("org.jetbrains.androidx.lifecycle:lifecycle-runtime:2.9.6")
@@ -63,7 +64,9 @@ val generateDesktopR = tasks.register("generateDesktopR") {
         outRes.deleteRecursively()
 
         val resourceTypes = listOf("drawable", "raw", "mipmap")
+        // как на Android 26+: адаптивный значок (anydpi) важнее готового растра, затем nodpi и плотности
         fun qualifierRank(type: String, dirName: String): Int = when {
+            dirName.contains("-anydpi") -> -1
             dirName == type -> 60
             dirName.endsWith("-nodpi") -> 0
             dirName.endsWith("-xxxhdpi") -> 10
@@ -96,6 +99,28 @@ val generateDesktopR = tasks.register("generateDesktopR") {
             }
         }
 
+        // Цвета из values/*.xml: они нужны адаптивным значкам (mipmap-anydpi-v26/*.xml ссылается
+        // на фон вида @color/ic_launcher_background), а на Desktop таблицы ресурсов AAPT нет.
+        val colorPattern = Regex("<color\\s+name=\"([^\"]+)\"\\s*>([^<]+)</color>")
+        val colors = LinkedHashMap<String, Long>()
+        root.listFiles { f -> f.isDirectory && f.name == "values" }.orEmpty()
+            .flatMap { dir -> dir.listFiles { f -> f.isFile && f.extension == "xml" }.orEmpty().toList() }
+            .forEach { file ->
+                colorPattern.findAll(file.readText()).forEach { match ->
+                    val value = match.groupValues[2].trim()
+                    // форматы Android: #RGB, #ARGB, #RRGGBB, #AARRGGBB
+                    val digits = if (value.startsWith("#")) value.substring(1) else ""
+                    val argb = when (digits.length) {
+                        3 -> 0xFF000000L or digits.map { it.toString().repeat(2).toLong(16) }.reduce { acc, part -> (acc shl 8) or part }
+                        4 -> digits.map { it.toString().repeat(2).toLong(16) }.reduce { acc, part -> (acc shl 8) or part }
+                        6 -> 0xFF000000L or digits.toLong(16)
+                        8 -> digits.toLong(16)
+                        else -> null
+                    }
+                    argb?.let { colors[match.groupValues[1]] = it }
+                }
+            }
+
         for (entry in entries) {
             val target = outRes.resolve("res/${entry.dir}/${entry.file}")
             target.parentFile.mkdirs()
@@ -126,6 +151,11 @@ val generateDesktopR = tasks.register("generateDesktopR") {
             appendLine("    val entries: List<DesktopResourceEntry> = listOf(")
             entries.forEach { appendLine("        DesktopResourceEntry(${it.id}, \"${it.type}\", \"${it.name}\", \"res/${it.dir}/${it.file}\"),") }
             appendLine("    )")
+            appendLine()
+            appendLine("    /** Цвета из каталога values (ARGB). */")
+            appendLine("    val colors: Map<String, Int> = mapOf(")
+            colors.forEach { (name, argb) -> appendLine("        \"$name\" to ${argb.toInt()},") }
+            appendLine("    )")
             appendLine("}")
         })
         logger.lifecycle("generateDesktopR: ${entries.size} resources for desktop")
@@ -143,3 +173,8 @@ kotlin {
 
 tasks.named("compileKotlin") { dependsOn(generateDesktopR) }
 tasks.withType<ProcessResources>().configureEach { dependsOn(generateDesktopR) }
+
+tasks.withType<Test>().configureEach {
+    // без предела тестовая машина берёт четверть ОЗУ машины; проверкам слоя совместимости хватает 1 ГБ
+    maxHeapSize = "1g"
+}

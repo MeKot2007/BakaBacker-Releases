@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -28,6 +27,9 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -44,15 +46,15 @@ private const val SKY_WIDTH = 360f
 private const val SKY_HEIGHT = 560f
 private const val SKY_GRAVITY = 1160f
 private const val SKY_THRUST = 570f
-private enum class SkyPhase { READY, RUNNING, PAUSED, OVER }
-private enum class SkyPilot(val label: String, val theme: AppTheme) {
+internal enum class SkyPhase { READY, RUNNING, PAUSED, OVER }
+internal enum class SkyPilot(val label: String, val theme: AppTheme) {
     COMET("Комета", AppTheme.MIKU),
     RUBY("Руби", AppTheme.TETO),
     RAY("Луч", AppTheme.NERU),
     MINT("Мята", AppTheme.GUMI)
 }
 
-private class SkyPad(
+internal class SkyPad(
     val origin: Float, val y: Float, val width: Float, val wave: Float,
     val offset: Float, var star: Boolean, val spring: Boolean
 ) {
@@ -60,7 +62,7 @@ private class SkyPad(
     var pulse = 0f
 }
 
-private class SkyRun(best: Int, pilotIndex: Int, private val random: kotlin.random.Random = kotlin.random.Random.Default) {
+internal class SkyRun(best: Int, pilotIndex: Int, private val random: kotlin.random.Random = kotlin.random.Random.Default) {
     var phase by mutableStateOf(SkyPhase.READY)
     var pilot by mutableStateOf(SkyPilot.values().getOrElse(pilotIndex) { SkyPilot.COMET })
     var score by mutableIntStateOf(0)
@@ -256,6 +258,12 @@ private fun skyPalette(
     return SkyColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущий забег: проверке нужно заглянуть в игру снаружи. */
+internal object SkyRelaySession {
+    @Volatile
+    var game: SkyRun? = null
+}
+
 @Composable
 fun CommunitySkyRelayScreen(
     currentTrack: AudioTrack?,
@@ -273,6 +281,13 @@ fun CommunitySkyRelayScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(SKY_PREFS, Context.MODE_PRIVATE) }
     val game = remember { SkyRun(prefs.getInt("best", 0), prefs.getInt("pilot", 0)) }
+    // Desktop: A/D и стрелки ведут цель, мышь целится и без нажатия
+    val keyboardControl = AppPlatform.current.handlesGameKeys
+    val keys = remember { MoveKeys() }
+    DisposableEffect(game) {
+        SkyRelaySession.game = game
+        onDispose { if (SkyRelaySession.game === game) SkyRelaySession.game = null }
+    }
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vividTheme, isGlitch) {
@@ -319,6 +334,7 @@ fun CommunitySkyRelayScreen(
             val rawDt = (now - previous) / 1_000_000_000f
             val dt = rawDt.coerceIn(0f, .05f)
             previous = now
+            if (keyboardControl && keys.x != 0f) game.aim((game.target ?: game.x) + keys.x * 300f * dt)
             val n = ceil(dt * 120f).toInt().coerceAtLeast(1)
             var event = 0
             repeat(n) { event = max(event, game.step(dt / n)) }
@@ -338,31 +354,61 @@ fun CommunitySkyRelayScreen(
         disabledContentColor = colors.ink.copy(alpha = .55f)
     )
     val suit = suits[game.pilot.ordinal]
-    val control = if (!running) Modifier else Modifier.pointerInput(game, round) {
-        awaitEachGesture {
-            val down = awaitFirstDown()
-            down.consume()
-            fun aim(x: Float) {
-                val fieldHeight = size.height - 50.dp.roundToPx()
-                val scale = min(size.width / SKY_WIDTH, fieldHeight / SKY_HEIGHT)
-                if (scale <= 0f) return
-                val goal = if (down.position.y >= fieldHeight) {
-                    val inset = 15.dp.toPx()
-                    SKY_WIDTH * (x - inset) / max(1f, size.width - 2f * inset)
-                } else SKY_WIDTH / 2f + (x - size.width / 2f) / scale
-                game.aim(goal)
+    val control = if (!running) Modifier else Modifier.pointerInput(game, round, keyboardControl) {
+        fun aim(at: Offset) {
+            val fieldHeight = size.height - 50.dp.roundToPx()
+            val scale = min(size.width / SKY_WIDTH, fieldHeight / SKY_HEIGHT)
+            if (scale <= 0f) return
+            val goal = if (at.y >= fieldHeight) {
+                val inset = 15.dp.toPx()
+                SKY_WIDTH * (at.x - inset) / max(1f, size.width - 2f * inset)
+            } else SKY_WIDTH / 2f + (at.x - size.width / 2f) / scale
+            game.aim(goal)
+        }
+        if (keyboardControl) {
+            // мышь целится и без нажатия: куда указала — туда бежит
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    if (event.type == PointerEventType.Move || event.type == PointerEventType.Enter) {
+                        event.changes.firstOrNull()?.let { aim(it.position) }
+                    }
+                }
             }
-            // Retain the last target so a short tap works between frames.
-            aim(down.position.x)
-            while (true) {
-                val e = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                if (!e.pressed) break
-                aim(e.position.x)
-                e.consume()
+        } else {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                down.consume()
+                // Retain the last target so a short tap works between frames.
+                aim(down.position)
+                while (true) {
+                    val e = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (!e.pressed) break
+                    aim(e.position)
+                    e.consume()
+                }
             }
         }
     }
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys(onReleaseAll = { keys.clear() }) { event ->
+                when {
+                    // Enter — главная кнопка: старт, заново, продолжить
+                    // фазу читаем у движка, а не из снимка композиции: пауза может встать и между кадрами
+                    event.pressed(Key.Enter) && game.phase != SkyPhase.RUNNING -> {
+                        tap()
+                        if (game.phase == SkyPhase.PAUSED) game.phase = SkyPhase.RUNNING else game.start()
+                        true
+                    }
+                    keys.onKey(event) -> true
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         AdaptiveGameScaffold(
             playfieldAspectRatio = 360f / 540f,
             contentPadding = PaddingValues(horizontal = 10.dp),
@@ -423,7 +469,16 @@ fun CommunitySkyRelayScreen(
                 }
             }
         ) {
-            Column(Modifier.fillMaxSize().then(control)) {
+            Column(Modifier.fillMaxSize().then(control).testTag("sky-field")) {
+                if (keyboardControl) {
+                    GameKeyHints(
+                        hints = listOf("A/D" to "движение", "мышь" to "цель", "Enter" to "старт"),
+                        capColor = colors.screenBg,
+                        borderColor = colors.ink.copy(alpha = .25f),
+                        textColor = colors.ink,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                    )
+                }
                 Box(Modifier.fillMaxWidth().weight(1f)
                     .chromaticSplitShape(enabled = isGlitch, shape = boardShape)
                     .clip(boardShape).background(colors.field)

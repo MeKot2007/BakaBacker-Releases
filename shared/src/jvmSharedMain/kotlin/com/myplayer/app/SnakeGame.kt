@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -637,7 +638,7 @@ class SnakeGameEngine(
     }
 }
 
-private object SnakeSession {
+internal object SnakeSession {
     private var engine: SnakeGameEngine? = null
 
     fun getOrCreate(context: Context): SnakeGameEngine {
@@ -1119,8 +1120,46 @@ fun SnakeScreen(
         }
     }
 
+    // клавиатура (Desktop): WASD/стрелки — поворот (очередь до двух поворотов не даёт врезаться
+    // при быстрой смене направления), Space/Enter/P — пауза, R — заново
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys {
+                when {
+                    it.pressed(Key.W, Key.DirectionUp) -> {
+                        sendDirection(SnakeDirection.UP)
+                        true
+                    }
+                    it.pressed(Key.S, Key.DirectionDown) -> {
+                        sendDirection(SnakeDirection.DOWN)
+                        true
+                    }
+                    it.pressed(Key.A, Key.DirectionLeft) -> {
+                        sendDirection(SnakeDirection.LEFT)
+                        true
+                    }
+                    it.pressed(Key.D, Key.DirectionRight) -> {
+                        sendDirection(SnakeDirection.RIGHT)
+                        true
+                    }
+                    it.pressed(Key.Spacebar, Key.Enter, Key.P) -> {
+                        if (engine.status == SnakeStatus.GAME_OVER || engine.status == SnakeStatus.VICTORY) {
+                            restartRun()
+                        } else {
+                            engine.togglePause()
+                            statusState = engine.status
+                            frameTickState.intValue++
+                        }
+                        true
+                    }
+                    it.pressed(Key.R) -> {
+                        if (engine.status == SnakeStatus.GAME_OVER || engine.status == SnakeStatus.VICTORY) restartRun()
+                        true
+                    }
+                    else -> false
+                }
+            },
         color = palette.screenBg
     ) {
         AdaptiveGameScaffold(

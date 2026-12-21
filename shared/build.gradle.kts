@@ -6,6 +6,7 @@
 //   desktopMain   — actual-реализации Desktop (JVM)
 //
 // Android-приложение (:app) и десктоп (:desktopApp) подключают этот модуль и работают на одном коде.
+import org.gradle.api.tasks.StopExecutionException
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -93,6 +94,17 @@ kotlin {
         getByName("jvmSharedTest").dependencies {
             implementation(libs.org.json)
         }
+        @OptIn(org.jetbrains.compose.ExperimentalComposeLibrary::class)
+        getByName("desktopTest").dependencies {
+            // нативная Skiko для опционального дыма настоящего окна (DesktopUiSmokeTest): без неё
+            // ComposeWindow в тестах не открывается
+            implementation(compose.desktop.currentOs)
+            // офскрин-проверки общего интерфейса (DesktopUiTest): сцена без окна, клики, снимки
+            implementation(compose.uiTest)
+            // стенд повторяет путь Esc настоящего окна: диспетчер «назад» сцены и его навигационный вход
+            implementation(libs.compose.ui.backhandler)
+            implementation(libs.androidx.navigationevent)
+        }
         androidMain.dependencies {
             // Те же версии Jetpack Compose, что и в :app (BOM), — без неявных обновлений
             api(project.dependencies.platform(libs.androidx.compose.bom))
@@ -118,18 +130,53 @@ kotlin {
             implementation(libs.ffmpeg)
             implementation("org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$ffmpegClassifier")
             implementation("org.bytedeco:javacpp:$javacppVersion:$ffmpegClassifier")
+            // Защита токенов стримингов через DPAPI (Windows); на Linux класс не загружается
+            implementation(libs.jna.platform)
         }
-        // Нативный аудиомост из сборочной папки — как ресурс desktopMain
+        // Проверки Desktop не выходят в связку ключей и DPAPI владельца машины: хранилище ключей сервисов
+// работает только с ключевым файлом (см. desktopKeyProtectors)
+tasks.withType<Test>().configureEach {
+    systemProperty("baka.desktopTest", "true")
+    // без предела тестовая машина берёт четверть ОЗУ машины (на 32 ГБ это 8 ГБ); сцене и движку хватает 2 ГБ
+    maxHeapSize = "2g"
+}
+
+// Нативный аудиомост из сборочной папки — как ресурс desktopMain
         getByName("desktopMain").resources.srcDir(nativeAudioOutputDir)
     }
 }
 
 val skipNativeAudio = providers.gradleProperty("skipNativeAudio").map { it.toBoolean() }.getOrElse(false)
+val requireNativeAudio = providers.gradleProperty("requireNativeAudio").map { it.toBoolean() }.getOrElse(false)
+
+/**
+ * Нативный аудиомост собирается только там, где Desktop-приложение действительно запускают или
+ * упаковывают (run, runDistributable, createDistributable, package*). Синхронизация IDE, сборка
+ * Android и тесты его не трогают: иначе машина без компилятора C++ (например, Android Studio на
+ * Windows) не может даже открыть проект. Флаг -PnativeAudio=true собирает мост принудительно,
+ * -PskipNativeAudio=true — не собирает никогда.
+ */
+fun String.isDesktopLaunchTask(): Boolean {
+    val name = substringAfterLast(':')
+    return name == "run" || name.startsWith("runDistributable") || name.startsWith("unpackDistributable") ||
+        name.startsWith("package") || name.startsWith("createDistributable") || name == "buildNativeAudioBridge"
+}
+
+/** Упаковка дистрибутива: без нативного моста сборка считается неудавшейся. */
+fun String.isDesktopPackagingTask(): Boolean {
+    val name = substringAfterLast(':')
+    return name.startsWith("package") || name.startsWith("createDistributable")
+}
+
+val nativeAudioRequested = gradle.startParameter.taskNames.any { it.isDesktopLaunchTask() } ||
+    providers.gradleProperty("nativeAudio").map { it.toBoolean() }.getOrElse(false)
+val nativeAudioPackaging = gradle.startParameter.taskNames.any { it.isDesktopPackagingTask() }
 
 /**
  * Сборка нативного аудиомоста для текущей платформы. Компилятор ищется по очереди (Linux: clang++, g++;
- * Windows: cl из окружения MSVC, затем clang++ с целью mingw-w64). Флаг -PskipNativeAudio=true
- * пропускает сборку — тогда Desktop выводит звук через резервный модуль Java Sound.
+ * Windows: cl из окружения MSVC, затем clang++ с целью mingw-w64). Без компилятора или при ошибке
+ * компиляции задача предупреждает и пропускается — Desktop выводит звук через резервный модуль
+ * Java Sound; неудавшейся сборка становится только при [required] (упаковка дистрибутива).
  */
 abstract class BuildNativeAudioBridgeTask : DefaultTask() {
     @get:Input
@@ -144,6 +191,10 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
     @get:Input
     abstract val skip: Property<Boolean>
 
+    /** true — нативный мост обязателен: ошибка компиляции ломает сборку, а не предупреждает. */
+    @get:Input
+    abstract val required: Property<Boolean>
+
     @get:InputDirectory
     abstract val sourceDirectory: DirectoryProperty
 
@@ -153,15 +204,27 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
     @get:Inject
     protected abstract val execOperations: ExecOperations
 
-    @TaskAction
-    fun build() {
+    init {
+        // после мягкой неудачи (нет компилятора) выход пуст: задача не должна считаться выполненной,
+        // иначе библиотека не соберётся и тогда, когда компилятор появится
+        outputs.upToDateWhen { libraryFile().isFile }
+    }
+
+    private fun libraryFile(): File {
         val isWindows = windows.get()
         val platformDirectory = when {
             isWindows -> if (arm64.get()) "windows-arm64" else "windows-x86_64"
             else -> if (arm64.get()) "linux-arm64" else "linux-x86_64"
         }
+        val directory = File(outputDirectory.get().asFile, "natives/$platformDirectory")
+        return File(directory, if (isWindows) "baka_audio.dll" else "libbaka_audio.so")
+    }
+
+    @TaskAction
+    fun build() {
+        val isWindows = windows.get()
         val source = File(sourceDirectory.get().asFile, if (isWindows) "baka_audio_windows.cpp" else "baka_audio_linux.cpp")
-        val library = File(File(outputDirectory.get().asFile, "natives/$platformDirectory"), if (isWindows) "baka_audio.dll" else "libbaka_audio.so")
+        val library = libraryFile()
         library.parentFile?.mkdirs()
         val includes = listOf("-I${javaHome.get()}/include", "-I${javaHome.get()}/include/${if (isWindows) "win32" else "linux"}")
         val candidates: List<List<String>> = if (isWindows) {
@@ -189,12 +252,19 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
             }
             library.delete()
         }
-        throw GradleException(
+        val reason = GradleException(
             "Не удалось собрать нативный аудиомост Baka Backer (${library.name}). Нужен компилятор C++ " +
                 "(Linux: clang++ или g++ и заголовки ALSA; Windows: MSVC Build Tools или mingw-w64). " +
                 "Для запуска без него собирайте с -PskipNativeAudio=true (звук пойдёт через Java Sound).",
             lastFailure
         )
+        if (required.get()) throw reason
+        logger.warn(
+            "Нативный аудиомост не собран: Desktop будет выводить звук через Java Sound. " +
+                "Причина: ${lastFailure?.message ?: reason.message}. Чтобы это не оставалось незамеченным, " +
+                "собирайте с -PrequireNativeAudio=true."
+        )
+        throw StopExecutionException()
     }
 }
 
@@ -204,7 +274,8 @@ val buildNativeAudioBridge = tasks.register<BuildNativeAudioBridgeTask>("buildNa
     windows.set(hostOs.isWindows)
     arm64.set(isArm64)
     javaHome.set(System.getProperty("java.home"))
-    skip.set(skipNativeAudio)
+    skip.set(skipNativeAudio || !nativeAudioRequested)
+    required.set(requireNativeAudio || nativeAudioPackaging)
     sourceDirectory.set(layout.projectDirectory.dir("src/native/cpp"))
     outputDirectory.set(nativeAudioOutputDir)
     onlyIf("skipNativeAudio") { !skip.get() }

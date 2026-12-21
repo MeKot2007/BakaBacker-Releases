@@ -1,5 +1,6 @@
 package com.myplayer.app.audio
 
+import android.content.Uris
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -36,6 +37,14 @@ interface MediaInput : Closeable {
         const val SEEK_END = 2
     }
 }
+
+/**
+ * Открывает локальный источник по URI общего кода (file://, путь, content:// медиастора
+ * или проводника). Сетевые источники подключаются стриминговыми клиентами.
+ */
+fun localMediaInput(uri: android.net.Uri): MediaInput =
+    Uris.toFileOrNull(uri)?.let { FileMediaInput(it) }
+        ?: throw IOException("Источник не поддерживается: $uri")
 
 /** Локальный файл с прямым доступом. */
 class FileMediaInput(private val file: File) : MediaInput {

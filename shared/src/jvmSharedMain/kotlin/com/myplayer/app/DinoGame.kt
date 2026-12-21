@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -1388,7 +1389,7 @@ private fun DinoPlayfieldCanvas(
     }
 }
 
-private object DinoSession {
+internal object DinoSession {
     private var engine: DinoGameEngine? = null
 
     fun getOrCreate(context: Context): DinoGameEngine {
@@ -1612,8 +1613,32 @@ fun DinoScreen(
     }
 
     // Surface блокирует прохождение касаний на список треков под игрой (как в Тетрисе, Шашках и Шахматах)
+    // клавиатура (Desktop): Space/↑/W — прыжок, ↓/S — присесть, пока клавиша держится
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys {
+                when {
+                    it.pressed(Key.Spacebar, Key.DirectionUp, Key.W) -> {
+                        if (engine.status != DinoGameStatus.PAUSED) {
+                            engine.pressJump()
+                            statusState = engine.status
+                            scoreState = engine.score
+                            frameTickState.intValue++
+                        }
+                        true
+                    }
+                    it.pressed(Key.DirectionDown, Key.S) -> {
+                        engine.setDucking(true)
+                        true
+                    }
+                    it.released(Key.DirectionDown, Key.S) -> {
+                        engine.setDucking(false)
+                        true
+                    }
+                    else -> false
+                }
+            },
         color = screenBg
     ) {
         AdaptiveGameScaffold(

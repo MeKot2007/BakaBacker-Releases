@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -28,6 +27,8 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -48,15 +49,15 @@ private const val BEAT_EDGE = 12f
 private const val BEAT_GRAVITY = 975f
 private const val BEAT_KICK = -276f
 
-private enum class BeatPhase { READY, ARMED, RUNNING, PAUSED, OVER }
-private enum class BeatPilot(val label: String, val theme: AppTheme) {
+internal enum class BeatPhase { READY, ARMED, RUNNING, PAUSED, OVER }
+internal enum class BeatPilot(val label: String, val theme: AppTheme) {
     COMET("Комета", AppTheme.MIKU),
     RUBY("Руби", AppTheme.TETO),
     RAY("Луч", AppTheme.NERU),
     MINT("Мята", AppTheme.GUMI)
 }
 
-private class BeatGate(var x: Float, val mid: Float, val gap: Float) {
+internal class BeatGate(var x: Float, val mid: Float, val gap: Float) {
     var scored = false
     var collected = false
     var open = false
@@ -69,7 +70,7 @@ private class BeatGate(var x: Float, val mid: Float, val gap: Float) {
     }
 }
 
-private class BeatFlight(
+internal class BeatFlight(
     best: Int,
     pilotIndex: Int,
     private val random: kotlin.random.Random = kotlin.random.Random.Default
@@ -283,6 +284,12 @@ private fun beatPalette(
     return BeatColors(bg, field, card, base.onBackground, accent, visible(other), border, neon, simple, isGlitch)
 }
 
+/** Текущий полёт: проверке нужно заглянуть в игру снаружи. */
+internal object BeatFlightSession {
+    @Volatile
+    var game: BeatFlight? = null
+}
+
 @Composable
 fun CommunityBeatFlightScreen(
     currentTrack: AudioTrack?,
@@ -300,6 +307,13 @@ fun CommunityBeatFlightScreen(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(BEAT_PREFS, Context.MODE_PRIVATE) }
     val game = remember { BeatFlight(prefs.getInt("best", 0), prefs.getInt("pilot", 0)) }
+    // Desktop: удержание ЛКМ или Space — непрерывный взмах вместо отдельных касаний
+    val keyboardControl = AppPlatform.current.handlesGameKeys
+    var holding by remember { mutableStateOf(false) }
+    DisposableEffect(game) {
+        BeatFlightSession.game = game
+        onDispose { if (BeatFlightSession.game === game) BeatFlightSession.game = null }
+    }
     val vividTheme = LocalIsVividTheme.current
     val isGlitch = LocalIsGlitchTheme.current
     val colors = remember(appTheme, gameTheme, gameSecondaryTheme, amoledBlack, vividTheme, isGlitch) {
@@ -347,6 +361,7 @@ fun CommunityBeatFlightScreen(
             val rawDt = (now - previous) / 1_000_000_000f
             val dt = rawDt.coerceIn(0f, .05f)
             previous = now
+            if (keyboardControl && holding) game.flap()
             val n = ceil(dt * 120f).toInt().coerceAtLeast(1)
             var event = 0
             repeat(n) { event = max(event, game.step(dt / n)) }
@@ -365,13 +380,50 @@ fun CommunityBeatFlightScreen(
         disabledContainerColor = colors.ink.copy(alpha = .12f),
         disabledContentColor = colors.ink.copy(alpha = .55f)
     )
-    Surface(modifier = Modifier.fillMaxSize(), color = colors.screenBg) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys(onReleaseAll = { holding = false }) { event ->
+                when {
+                    // Enter — главная кнопка: старт, заново, продолжить
+                    // фазу читаем у движка, а не из снимка композиции: пауза может встать и между кадрами
+                    event.pressed(Key.Enter) && game.phase != BeatPhase.RUNNING -> {
+                        tap()
+                        if (game.phase == BeatPhase.PAUSED) game.resume() else game.start()
+                        true
+                    }
+                    event.pressed(Key.Spacebar) -> {
+                        holding = true
+                        game.flap()
+                        true
+                    }
+                    event.released(Key.Spacebar) -> {
+                        holding = false
+                        true
+                    }
+                    else -> false
+                }
+            },
+        color = colors.screenBg
+    ) {
         val suit = suits[game.pilot.ordinal]
         val control = if (!running && !armed) Modifier else Modifier.pointerInput(game, round) {
             awaitEachGesture {
                 val down = awaitFirstDown()
                 down.consume()
                 game.flap()
+                if (keyboardControl) {
+                    // удержание кнопки мыши = взмах каждый кадр
+                    holding = true
+                    try {
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                        }
+                    } finally {
+                        holding = false
+                    }
+                }
             }
         }
         AdaptiveGameScaffold(
@@ -433,7 +485,16 @@ fun CommunityBeatFlightScreen(
                 }
             }
         ) {
-            Column(Modifier.fillMaxSize().then(control)) {
+            Column(Modifier.fillMaxSize().then(control).testTag("beat-field")) {
+                if (keyboardControl) {
+                    GameKeyHints(
+                        hints = listOf("ЛКМ" to "взмах", "Space" to "взмах", "Enter" to "старт"),
+                        capColor = colors.screenBg,
+                        borderColor = colors.ink.copy(alpha = .25f),
+                        textColor = colors.ink,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                    )
+                }
                 Box(Modifier.fillMaxWidth().weight(1f)
                     .chromaticSplitShape(enabled = isGlitch, shape = boardShape)
                     .clip(boardShape).background(colors.field)

@@ -72,6 +72,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -89,19 +91,19 @@ import kotlin.math.sin
 private const val BOARD_SIZE = 8
 private const val CHECKERS_PREFS = "baka_backer_checkers_prefs"
 
-private enum class CheckersMode(val title: String) {
+internal enum class CheckersMode(val title: String) {
     VS_BOT("Бот"),
     TWO_PLAYERS("2 игрока"),
     BLUETOOTH("Онлайн / BT")
 }
 
-private enum class CheckersDifficulty(val title: String, val depth: Int, val maxThinkMs: Long) {
+internal enum class CheckersDifficulty(val title: String, val depth: Int, val maxThinkMs: Long) {
     EASY("Лёгкий", 1, 80L),
     MEDIUM("Средний", 3, 200L),
     HARD("Сложный", 5, 350L)
 }
 
-private enum class CheckerColor {
+internal enum class CheckerColor {
     WHITE,
     BLACK;
 
@@ -110,14 +112,14 @@ private enum class CheckerColor {
     fun forwardRowDelta(): Int = if (this == WHITE) -1 else 1
 }
 
-private data class CheckerPiece(
+internal data class CheckerPiece(
     val color: CheckerColor,
     val isKing: Boolean = false
 )
 
-private data class CheckersPos(val row: Int, val col: Int)
+internal data class CheckersPos(val row: Int, val col: Int)
 
-private data class CheckersMove(
+internal data class CheckersMove(
     val from: CheckersPos,
     val steps: List<CheckersPos>,
     val captured: List<CheckersPos> = emptyList(),
@@ -126,14 +128,14 @@ private data class CheckersMove(
     val to: CheckersPos get() = steps.last()
 }
 
-private enum class CheckersStatus {
+internal enum class CheckersStatus {
     PLAYING,
     WHITE_WON,
     BLACK_WON,
     DRAW
 }
 
-private data class CheckersSnapshot(
+internal data class CheckersSnapshot(
     val board: Array<Array<CheckerPiece?>>,
     val turn: CheckerColor,
     val lastMoveFrom: CheckersPos?,
@@ -141,7 +143,7 @@ private data class CheckersSnapshot(
     val movesWithoutCaptureOrMan: Int
 )
 
-private data class CheckersMoveAnimation(
+internal data class CheckersMoveAnimation(
     val id: Int,
     val piece: CheckerPiece,
     val waypoints: List<CheckersPos>,
@@ -150,7 +152,7 @@ private data class CheckersMoveAnimation(
     val promotedToKing: Boolean
 )
 
-private object CheckersRules {
+internal object CheckersRules {
     private val ALL_DIAGS = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
 
     fun createInitialBoard(): Array<Array<CheckerPiece?>> {
@@ -374,7 +376,7 @@ private object CheckersRules {
     }
 }
 
-private object CheckersBotAi {
+internal object CheckersBotAi {
     private class SearchContext(val deadlineMs: Long) {
         var nodesVisited: Int = 0
         var timedOut: Boolean = false
@@ -507,7 +509,7 @@ private object CheckersBotAi {
     }
 }
 
-private object CheckersSession {
+internal object CheckersSession {
     private var engine: CheckersEngine? = null
 
     fun getOrCreate(context: Context): CheckersEngine {
@@ -515,7 +517,7 @@ private object CheckersSession {
     }
 }
 
-private class CheckersEngine(context: Context) {
+internal class CheckersEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(CHECKERS_PREFS, Context.MODE_PRIVATE)
 
     var mode by mutableStateOf(loadMode())
@@ -646,9 +648,7 @@ private class CheckersEngine(context: Context) {
     }
 
     fun onSquareTap(row: Int, col: Int): Boolean {
-        if (status != CheckersStatus.PLAYING || isBotThinking) return false
-        if (mode == CheckersMode.VS_BOT && turn == CheckerColor.BLACK) return false
-        if (mode == CheckersMode.BLUETOOTH && (!btConnected || turn != btLocalColor)) return false
+        if (!canMoveNow()) return false
 
         val pos = CheckersPos(row, col)
 
@@ -688,6 +688,43 @@ private class CheckersEngine(context: Context) {
             boardVersion++
         }
         return false
+    }
+
+    /** Ходить можно: партия идёт, бот не думает и сейчас ход локального игрока. */
+    private fun canMoveNow(): Boolean =
+        status == CheckersStatus.PLAYING && !isBotThinking &&
+            (mode != CheckersMode.VS_BOT || turn == CheckerColor.WHITE) &&
+            (mode != CheckersMode.BLUETOOTH || (btConnected && turn == btLocalColor))
+
+    /** С этой клетки шашку можно взять мышью (Desktop); в середине цепочки взятий — нельзя. */
+    fun canPickUp(row: Int, col: Int): Boolean =
+        canMoveNow() && activeChainStepIndex == 0 && legalMoves.any { it.from == CheckersPos(row, col) }
+
+    /** Начало перетаскивания: клетка выбирается, видны возможные ходы. */
+    fun onDragStart(row: Int, col: Int) {
+        if (selectedPos != CheckersPos(row, col)) {
+            selectedPos = CheckersPos(row, col)
+            boardVersion++
+        }
+    }
+
+    /** Шашку отпустили над клеткой: первый шаг легального хода исполняется как при клике. */
+    fun onSquareDrop(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int): Boolean {
+        if (!canMoveNow() || activeChainStepIndex > 0) return false
+        val from = CheckersPos(fromRow, fromCol)
+        val to = CheckersPos(toRow, toCol)
+        val matching = legalMoves.filter { it.from == from && it.steps.firstOrNull() == to }
+        if (matching.isEmpty()) return false
+        selectedPos = from
+        chainPreSnapshot = CheckersSnapshot(
+            board = CheckersRules.copyBoard(board),
+            turn = turn,
+            lastMoveFrom = lastMoveFrom,
+            lastMoveTo = lastMoveTo,
+            movesWithoutCaptureOrMan = movesWithoutCaptureOrMan
+        )
+        advanceInteractiveStep(matching, to)
+        return true
     }
 
     private fun advanceInteractiveStep(matching: List<CheckersMove>, dest: CheckersPos) {
@@ -1407,22 +1444,52 @@ fun CheckersScreen(
                         .padding(8.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    // Desktop: шашку несут за курсором с тем же захватом, с каким её взяли
+                    var dragFrom by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+                    var dragPos by remember { mutableStateOf(Offset.Zero) }
+                    var grabDelta by remember { mutableStateOf(Offset.Zero) }
+                    var boardPx by remember { mutableStateOf(0) }
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(RoundedCornerShape(6.dp))
-                            .pointerInput(engine.mode, engine.status, flipBoard) {
-                                detectTapGestures { offset ->
-                                    val cellPx = size.width / BOARD_SIZE.toFloat()
-                                    val dispCol = (offset.x / cellPx).toInt().coerceIn(0, BOARD_SIZE - 1)
-                                    val dispRow = (offset.y / cellPx).toInt().coerceIn(0, BOARD_SIZE - 1)
-                                    val row = flipBoardCoord(dispRow, flipBoard)
-                                    val col = flipBoardCoord(dispCol, flipBoard)
+                            .testTag("checkers-board")
+                            .onSizeChanged { boardPx = it.width }
+                            .boardDrag(
+                                cellAt = { offset ->
+                                    if (boardPx <= 0) {
+                                        null
+                                    } else {
+                                        val cellPx = boardPx / BOARD_SIZE.toFloat()
+                                        val dispCol = (offset.x / cellPx).toInt().coerceIn(0, BOARD_SIZE - 1)
+                                        val dispRow = (offset.y / cellPx).toInt().coerceIn(0, BOARD_SIZE - 1)
+                                        flipBoardCoord(dispRow, flipBoard) to flipBoardCoord(dispCol, flipBoard)
+                                    }
+                                },
+                                canPickUp = { row, col -> engine.canPickUp(row, col) },
+                                onTap = { row, col ->
                                     if (engine.onSquareTap(row, col)) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
+                                },
+                                onDrop = { fromRow, fromCol, toRow, toCol ->
+                                    if (engine.onSquareDrop(fromRow, fromCol, toRow, toCol)) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                },
+                                onDrag = { from, position ->
+                                    if (from != null && dragFrom != from) {
+                                        val cellPx = boardPx / BOARD_SIZE.toFloat()
+                                        grabDelta = position - Offset(
+                                            (flipBoardCoord(from.second, flipBoard) + 0.5f) * cellPx,
+                                            (flipBoardCoord(from.first, flipBoard) + 0.5f) * cellPx
+                                        )
+                                        engine.onDragStart(from.first, from.second)
+                                    }
+                                    dragFrom = from
+                                    dragPos = position
                                 }
-                            }
+                            )
                     ) {
                         @Suppress("UNUSED_VARIABLE")
                         val v = engine.boardVersion

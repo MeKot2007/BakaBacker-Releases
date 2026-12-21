@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -67,6 +66,36 @@ private const val GITHUB_LATEST_RELEASE_API =
 const val GITHUB_RELEASES_WEB_URL =
     "https://github.com/MeKot2007/BakaBacker-Releases/releases"
 
+/** Файл релиза на GitHub: установщик, образ, контрольная сумма. */
+data class ReleaseAsset(
+    val name: String,
+    val downloadUrl: String,
+    val sizeBytes: Long,
+    /** Контрольная сумма от GitHub API (`sha256:<hex>`), если релиз её публикует. */
+    val digest: String = ""
+)
+
+/** Пакет обновления для платформы: Desktop выбирает его под свою систему и архитектуру. */
+data class UpdatePackage(
+    val fileName: String,
+    val downloadUrl: String,
+    val sizeBytes: Long,
+    /** Ожидаемая SHA-256 (шестнадцатичная строка); null — сумму нужно взять из [checksumsUrl]. */
+    val sha256: String?,
+    /** Файл релиза с суммами (`SHA256SUMS`), если сумма пакета не указана в самом релизе. */
+    val checksumsUrl: String? = null
+)
+
+/** Итог запуска скачанного пакета обновления. */
+enum class UpdateLaunch {
+    LAUNCHED,
+    /** Файл не совпал с контрольной суммой: обновление не запускается. */
+    CHECKSUM_MISMATCH,
+    /** В релизе нет контрольной суммы: пакет не проверен и не запускается. */
+    NO_CHECKSUM,
+    FAILED
+}
+
 data class AppReleaseInfo(
     val versionName: String,
     val releaseTitle: String,
@@ -74,7 +103,9 @@ data class AppReleaseInfo(
     val apkDownloadUrl: String,
     val apkFileName: String,
     val apkSizeBytes: Long,
-    val releasePageUrl: String
+    val releasePageUrl: String,
+    /** Все файлы релиза: Desktop выбирает из них установщик под свою систему. */
+    val assets: List<ReleaseAsset> = emptyList()
 )
 
 sealed interface UpdateCheckResult {
@@ -141,33 +172,35 @@ object AppUpdateVersionUtils {
         val releasePageUrl = rootFields["html_url"]?.trim()?.takeIf { it.isNotBlank() }
             ?: GITHUB_RELEASES_WEB_URL
 
-        var apkUrl = ""
-        var apkFileName = ""
-        var apkSize = 0L
-
+        val assets = ArrayList<ReleaseAsset>()
         val assetsArraySlice = rootFields["assets"]
         if (assetsArraySlice != null && assetsArraySlice.startsWith("[")) {
             for (assetObjSlice in splitTopLevelArrayObjects(assetsArraySlice)) {
                 val assetFields = parseFlatObjectFields(assetObjSlice) ?: continue
                 val assetName = assetFields["name"]?.trim().orEmpty()
                 val downloadUrl = assetFields["browser_download_url"]?.trim().orEmpty()
-                if (assetName.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotBlank()) {
-                    apkFileName = assetName
-                    apkUrl = downloadUrl
-                    apkSize = assetFields["size"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-                    break
-                }
+                if (assetName.isBlank() || downloadUrl.isBlank()) continue
+                assets += ReleaseAsset(
+                    name = assetName,
+                    downloadUrl = downloadUrl,
+                    sizeBytes = assetFields["size"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                    // у старых релизов поле отсутствует или равно null
+                    digest = assetFields["digest"]?.trim()?.takeUnless { it == "null" }.orEmpty()
+                )
             }
         }
+        // Android ставит APK: первый файл релиза с таким расширением
+        val apk = assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
 
         return AppReleaseInfo(
             versionName = versionName,
             releaseTitle = releaseTitle,
             changelog = changelog,
-            apkDownloadUrl = apkUrl,
-            apkFileName = apkFileName,
-            apkSizeBytes = apkSize,
-            releasePageUrl = releasePageUrl
+            apkDownloadUrl = apk?.downloadUrl.orEmpty(),
+            apkFileName = apk?.name.orEmpty(),
+            apkSizeBytes = apk?.sizeBytes ?: 0L,
+            releasePageUrl = releasePageUrl,
+            assets = assets
         )
     }
 
@@ -352,10 +385,9 @@ object AppUpdater {
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                     val release = AppUpdateVersionUtils.parseGithubLatestRelease(body)
                         ?: return@withContext UpdateCheckResult.Error("Не удалось разобрать ответ сервера обновлений.")
-                    if (release.apkDownloadUrl.isBlank()) {
-                        return@withContext UpdateCheckResult.Error(
-                            "В релизе v${release.versionName} пока не прикреплён APK-файл."
-                        )
+                    // Android нужен APK, Desktop — пакет под свою систему
+                    if (release.apkDownloadUrl.isBlank() && AppPlatform.current.updatePackageFor(release) == null) {
+                        return@withContext UpdateCheckResult.Error(AppPlatform.current.missingUpdatePackageMessage(release))
                     }
                     if (AppUpdateVersionUtils.isNewerVersion(release.versionName, currentVersion)) {
                         UpdateCheckResult.UpdateAvailable(release)
@@ -379,9 +411,25 @@ object AppUpdater {
         }
     }
 
+    /** Скачивает APK релиза (Android). */
     suspend fun downloadApk(
         context: Context,
         release: AppReleaseInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): File = downloadPackage(
+        context = context,
+        targetName = "BakaBacker-${release.versionName}.apk",
+        downloadUrl = release.apkDownloadUrl,
+        knownSizeBytes = release.apkSizeBytes,
+        onProgress = onProgress
+    )
+
+    /** Скачивает файл обновления в каталог обновлений, следуя перенаправлениям GitHub. */
+    suspend fun downloadPackage(
+        context: Context,
+        targetName: String,
+        downloadUrl: String,
+        knownSizeBytes: Long,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val updatesDir = File(context.cacheDir, "updates").apply {
@@ -392,10 +440,11 @@ object AppUpdater {
             }
         }
 
-        val partFile = File(updatesDir, "BakaBacker-update.apk.part")
-        val targetFile = File(updatesDir, "BakaBacker-${release.versionName}.apk")
+        // имя файла берётся как есть: без каталогов
+        val partFile = File(updatesDir, "BakaBacker-update.part")
+        val targetFile = File(updatesDir, targetName.substringAfterLast('/').substringAfterLast('\\'))
 
-        var currentUrl = release.apkDownloadUrl
+        var currentUrl = downloadUrl
         var activeConn: HttpURLConnection? = null
         try {
             var redirectCount = 0
@@ -419,7 +468,7 @@ object AppUpdater {
                     val location = conn.getHeaderField("Location")
                     conn.disconnect()
                     if (location.isNullOrBlank() || redirectCount >= 5) {
-                        error("Слишком много перенаправлений при загрузке APK.")
+                        error("Слишком много перенаправлений при загрузке файла обновления.")
                     }
                     currentUrl = URL(URL(currentUrl), location).toString()
                     redirectCount++
@@ -427,14 +476,14 @@ object AppUpdater {
                 }
                 if (status != HttpURLConnection.HTTP_OK) {
                     conn.disconnect()
-                    error("Ошибка загрузки APK (HTTP $status).")
+                    error("Ошибка загрузки файла обновления (HTTP $status).")
                 }
                 activeConn = conn
                 break
             }
 
             val conn = activeConn
-            val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: release.apkSizeBytes
+            val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: knownSizeBytes
             var downloaded = 0L
             var lastReported = 0L
             onProgress(0L, totalBytes)
@@ -544,16 +593,34 @@ fun AppUpdateDialog(
 
     fun startDownload(release: AppReleaseInfo) {
         if (downloadJob?.isActive == true) return
-        phase = UpdateDialogPhase.Downloading(release, 0L, release.apkSizeBytes)
+        // Desktop ставит пакет под свою систему, Android — APK
+        val pkg = AppPlatform.current.updatePackageFor(release)
+        phase = UpdateDialogPhase.Downloading(release, 0L, pkg?.sizeBytes ?: release.apkSizeBytes)
         downloadJob = scope.launch {
             try {
                 var lastUiDownloaded = 0L
-                val downloadedFile = AppUpdater.downloadApk(context, release) { done, total ->
+                val onProgress: (Long, Long) -> Unit = { done, total ->
                     if (done == 0L || done - lastUiDownloaded >= 64 * 1024 || (total > 0L && done >= total)) {
                         lastUiDownloaded = done
                         phase = UpdateDialogPhase.Downloading(release, done, total)
                     }
                 }
+                if (pkg != null) {
+                    // пакет скачан: платформа сверяет контрольную сумму и запускает установщик
+                    val file = AppUpdater.downloadPackage(context, pkg.fileName, pkg.downloadUrl, pkg.sizeBytes, onProgress)
+                    phase = when (AppPlatform.current.launchUpdate(context, file, pkg)) {
+                        UpdateLaunch.LAUNCHED -> UpdateDialogPhase.ReadyToInstall(release, file, needsUnknownSourcesHint = false)
+                        UpdateLaunch.CHECKSUM_MISMATCH -> UpdateDialogPhase.Error(
+                            "Скачанный файл не совпал с контрольной суммой SHA-256. Обновление не запускается."
+                        )
+                        UpdateLaunch.NO_CHECKSUM -> UpdateDialogPhase.Error(
+                            "В релизе нет контрольной суммы SHA-256. Обновление не запускается."
+                        )
+                        UpdateLaunch.FAILED -> UpdateDialogPhase.Error("Не удалось запустить установщик обновления.")
+                    }
+                    return@launch
+                }
+                val downloadedFile = AppUpdater.downloadApk(context, release, onProgress)
                 when (AppUpdater.installApk(context, downloadedFile)) {
                     InstallLaunchResult.LAUNCHED -> {
                         phase = UpdateDialogPhase.ReadyToInstall(
@@ -660,7 +727,8 @@ fun AppUpdateDialog(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
-                            val sizeLabel = AppUpdateVersionUtils.formatFileSizeMb(cur.release.apkSizeBytes)
+                            val packageSize = AppPlatform.current.updatePackageFor(cur.release)?.sizeBytes ?: cur.release.apkSizeBytes
+                            val sizeLabel = AppUpdateVersionUtils.formatFileSizeMb(packageSize)
                             if (sizeLabel.isNotBlank()) {
                                 Text(
                                     text = sizeLabel,

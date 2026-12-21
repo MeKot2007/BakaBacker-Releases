@@ -1,5 +1,6 @@
 package com.myplayer.app
 import android.content.Context
+import androidx.compose.ui.input.key.Key
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.Dispatchers
@@ -113,6 +114,7 @@ object SekaiPrefsStorage {
     private const val PREFS_NAME = "baka_backer_sekai_prefs"
     private const val KEY_NOTE_SPEED = "sekai_note_speed"
     private const val KEY_AUDIO_OFFSET = "sekai_audio_offset_ms"
+    private const val KEY_LANE_KEYS = "sekai_lane_keys"
 
     fun getNoteSpeed(context: Context): Float =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -133,6 +135,19 @@ object SekaiPrefsStorage {
     fun saveAudioOffsetMs(context: Context, offsetMs: Int) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putInt(KEY_AUDIO_OFFSET, offsetMs.coerceIn(-250, 250))
+            .apply()
+    }
+
+    /** Клавиши дорожек (Desktop); сохранённые читаются, только если их четыре. */
+    fun getLaneKeys(context: Context): List<Key> {
+        val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LANE_KEYS, null)
+        val codes = saved?.split(',')?.mapNotNull { it.trim().toLongOrNull() }
+        return if (codes != null && codes.size == SEKAI_DEFAULT_KEYS.size) codes.map { Key(it) } else SEKAI_DEFAULT_KEYS
+    }
+
+    fun saveLaneKeys(context: Context, keys: List<Key>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_LANE_KEYS, keys.joinToString(",") { it.keyCode.toString() })
             .apply()
     }
 
@@ -172,6 +187,9 @@ object SekaiPrefsStorage {
         return isNewBest
     }
 }
+
+/** Клавиши дорожек по умолчанию (Desktop): D, F, J, K. */
+internal val SEKAI_DEFAULT_KEYS: List<Key> = listOf(Key.D, Key.F, Key.J, Key.K)
 
 object RhythmChartGenerator {
     private const val LEGACY_CACHE_DIR_V1 = "sekai_charts_v1"

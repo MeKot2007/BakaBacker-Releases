@@ -1,16 +1,18 @@
 package com.myplayer.app.desktop
 
-import androidx.compose.material.Text
-import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
-import androidx.compose.ui.window.rememberWindowState
-import androidx.compose.ui.unit.DpSize
-import androidx.compose.ui.unit.dp
-import com.myplayer.app.platform.currentPlatformName
+import com.myplayer.app.startDesktopMainActivity
+import com.myplayer.app.startDesktopPlatform
+import com.myplayer.app.system.BakaBackerTray
+import com.myplayer.app.system.BakaBackerWidget
 
-fun main() = application {
-    val state = rememberWindowState(size = DpSize(1100.dp, 720.dp))
-    Window(onCloseRequest = ::exitApplication, title = "Baka Backer", state = state) {
-        Text("Baka Backer • ${currentPlatformName()}")
+fun main(args: Array<String>) {
+    // окружение приложения: каталог данных, движок, библиотека папок, звуки приложения,
+    // единственный экземпляр, трей и обработчики будильника
+    startDesktopPlatform(args = args.toList())
+    application {
+        startDesktopMainActivity()
+        BakaBackerTray()
+        BakaBackerWidget()
     }
 }

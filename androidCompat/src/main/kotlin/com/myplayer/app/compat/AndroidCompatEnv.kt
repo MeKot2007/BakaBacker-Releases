@@ -105,12 +105,55 @@ object AndroidCompatEnv {
     var activityFinishHandler: ((Activity) -> Unit)? = null
 
     /**
+     * Закрытие окна пользователем (крестик): вернёт true — окно только скрывается (приложение
+     * остаётся в трее), Activity не завершается. Подключается десктопным приложением.
+     */
+    @Volatile
+    var windowCloseHandler: ((Activity) -> Boolean)? = null
+
+    /**
+     * Нажатие клавиши, не поглощённое элементами интерфейса (поле ввода, кнопка): вернёт true —
+     * клавиша обработана приложением (горячие клавиши Desktop). Подключается десктопным приложением.
+     */
+    @Volatile
+    var keyEventHandler: ((androidx.compose.ui.input.key.KeyEvent) -> Boolean)? = null
+
+    /**
+     * В фокусе ли поле ввода (по семантике интерфейса). Пока поле в фокусе, горячие клавиши не действуют.
+     * Окно хоста спрашивает семантику самого окна; для стороннего окна ([activityHost]) задаётся здесь.
+     */
+    @Volatile
+    var focusedTextInput: (() -> Boolean)? = null
+
+    /**
+     * Есть ли у чего-нибудь в сцене фокус (попап, другой корень). Если фокус ушёл другому окну сцены,
+     * корень горячего окна его не отбирает. Для окна хоста спрашивается семантика окна, для
+     * стороннего окна ([activityHost]) задаётся здесь.
+     */
+    @Volatile
+    var sceneHasFocus: (() -> Boolean?)? = null
+
+    /**
+     * Следующее показанное окно Activity открывается скрытым (запуск «в трей» по аргументу --tray);
+     * сбрасывается после первого показа.
+     */
+    @Volatile
+    var startHidden: Boolean = false
+
+    /**
      * Библиотека аудио пользователя для «медиастора» (запрос content://media/external/audio/media):
      * десктопное приложение отдаёт треки так, чтобы общий код (выбор трека будильника) видел
      * те же файлы, что и основная библиотека.
      */
     @Volatile
     var mediaAudioLibrary: (() -> List<MediaAudioRow>)? = null
+
+    /**
+     * Обложка альбома для content://media/external/audio/albumart/<albumId>: десктопное приложение
+     * извлекает встроенную обложку из файла альбома и отдаёт её файл (как MediaStore на Android).
+     */
+    @Volatile
+    var mediaAlbumArt: ((albumId: Long) -> File?)? = null
 
     /**
      * Показ окна Activity общего кода (например, экран звонящего будильника): (activity, содержимое).
@@ -147,5 +190,8 @@ class MediaAudioRow(
     val artist: String?,
     val albumId: Long,
     val path: String,
-    val durationMs: Long
+    val durationMs: Long,
+    val album: String? = null,
+    /** Как MediaStore.DATE_ADDED: секунды эпохи. */
+    val dateAdded: Long = 0L
 )

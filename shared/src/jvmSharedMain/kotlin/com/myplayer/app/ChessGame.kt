@@ -73,6 +73,8 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -89,19 +91,19 @@ import kotlin.math.sin
 private const val CHESS_BOARD_SIZE = 8
 private const val CHESS_PREFS = "baka_backer_chess_prefs"
 
-private enum class ChessMode(val title: String) {
+internal enum class ChessMode(val title: String) {
     VS_BOT("Бот"),
     TWO_PLAYERS("2 игрока"),
     BLUETOOTH("Онлайн / BT")
 }
 
-private enum class ChessDifficulty(val title: String, val depth: Int, val maxThinkMs: Long) {
+internal enum class ChessDifficulty(val title: String, val depth: Int, val maxThinkMs: Long) {
     EASY("Лёгкий", 1, 100L),
     MEDIUM("Средний", 2, 240L),
     HARD("Сложный", 3, 420L)
 }
 
-private enum class ChessColor {
+internal enum class ChessColor {
     WHITE,
     BLACK;
 
@@ -111,7 +113,7 @@ private enum class ChessColor {
     fun backRow(): Int = if (this == WHITE) 7 else 0
 }
 
-private enum class ChessPieceType(val material: Int) {
+internal enum class ChessPieceType(val material: Int) {
     PAWN(100),
     KNIGHT(320),
     BISHOP(330),
@@ -120,21 +122,21 @@ private enum class ChessPieceType(val material: Int) {
     KING(20_000)
 }
 
-private data class ChessPiece(
+internal data class ChessPiece(
     val color: ChessColor,
     val type: ChessPieceType
 )
 
-private data class ChessPos(val row: Int, val col: Int)
+internal data class ChessPos(val row: Int, val col: Int)
 
-private data class ChessCastlingRights(
+internal data class ChessCastlingRights(
     val wK: Boolean = true,
     val wQ: Boolean = true,
     val bK: Boolean = true,
     val bQ: Boolean = true
 )
 
-private data class ChessMove(
+internal data class ChessMove(
     val from: ChessPos,
     val to: ChessPos,
     val promotion: ChessPieceType? = null,
@@ -143,7 +145,7 @@ private data class ChessMove(
     val isEnPassant: Boolean = false
 )
 
-private data class ChessPositionState(
+internal data class ChessPositionState(
     val board: Array<Array<ChessPiece?>>,
     val turn: ChessColor,
     val castling: ChessCastlingRights,
@@ -151,7 +153,7 @@ private data class ChessPositionState(
     val halfMoveClock: Int
 )
 
-private enum class ChessStatus {
+internal enum class ChessStatus {
     PLAYING,
     WHITE_WON,
     BLACK_WON,
@@ -161,7 +163,7 @@ private enum class ChessStatus {
     DRAW_REPETITION
 }
 
-private data class ChessSnapshot(
+internal data class ChessSnapshot(
     val position: ChessPositionState,
     val lastMoveFrom: ChessPos?,
     val lastMoveTo: ChessPos?,
@@ -169,7 +171,7 @@ private data class ChessSnapshot(
     val capturedByBlack: List<ChessPieceType>
 )
 
-private data class ChessMoveAnimation(
+internal data class ChessMoveAnimation(
     val id: Int,
     val movingPiece: ChessPiece,
     val finalPiece: ChessPiece,
@@ -182,7 +184,7 @@ private data class ChessMoveAnimation(
     val capturedPiece: ChessPiece? = null
 )
 
-private object ChessRules {
+internal object ChessRules {
     private val KNIGHT_STEPS = arrayOf(
         -2 to -1, -2 to 1, -1 to -2, -1 to 2,
         1 to -2, 1 to 2, 2 to -1, 2 to 1
@@ -594,7 +596,7 @@ private object ChessRules {
     }
 }
 
-private object ChessBotAi {
+internal object ChessBotAi {
     private class SearchContext(val deadlineMs: Long) {
         var nodesVisited: Int = 0
         var timedOut: Boolean = false
@@ -820,7 +822,7 @@ private object ChessBotAi {
     }
 }
 
-private object ChessSession {
+internal object ChessSession {
     private var engine: ChessEngine? = null
 
     fun getOrCreate(context: Context): ChessEngine {
@@ -828,7 +830,7 @@ private object ChessSession {
     }
 }
 
-private class ChessEngine(context: Context) {
+internal class ChessEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(CHESS_PREFS, Context.MODE_PRIVATE)
 
     var mode by mutableStateOf(loadMode())
@@ -967,9 +969,7 @@ private class ChessEngine(context: Context) {
     }
 
     fun onSquareTap(row: Int, col: Int): Boolean {
-        if (status != ChessStatus.PLAYING || isBotThinking || pendingPromotionTo != null) return false
-        if (mode == ChessMode.VS_BOT && position.turn == ChessColor.BLACK) return false
-        if (mode == ChessMode.BLUETOOTH && (!btConnected || position.turn != btLocalColor)) return false
+        if (!canMoveNow()) return false
 
         val pos = ChessPos(row, col)
         val sel = selectedPos
@@ -998,6 +998,39 @@ private class ChessEngine(context: Context) {
             boardVersion++
         }
         return false
+    }
+
+    /** Ходить можно: партия идёт, бот не думает, очередь превращения не открыта и сейчас ход локального игрока. */
+    private fun canMoveNow(): Boolean =
+        status == ChessStatus.PLAYING && !isBotThinking && pendingPromotionTo == null &&
+            (mode != ChessMode.VS_BOT || position.turn == ChessColor.WHITE) &&
+            (mode != ChessMode.BLUETOOTH || (btConnected && position.turn == btLocalColor))
+
+    /** С этой клетки фигуру можно взять мышью (Desktop). */
+    fun canPickUp(row: Int, col: Int): Boolean = canMoveNow() && legalMoves.any { it.from == ChessPos(row, col) }
+
+    /** Начало перетаскивания: клетка выбирается, видны возможные ходы. */
+    fun onDragStart(row: Int, col: Int) {
+        if (selectedPos != ChessPos(row, col)) {
+            selectedPos = ChessPos(row, col)
+            boardVersion++
+        }
+    }
+
+    /** Фигуру отпустили над клеткой: легальный ход исполняется, превращение пешки открывает выбор. */
+    fun onSquareDrop(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int): Boolean {
+        if (!canMoveNow()) return false
+        val from = ChessPos(fromRow, fromCol)
+        val to = ChessPos(toRow, toCol)
+        val matching = legalMoves.filter { it.from == from && it.to == to }
+        if (matching.isEmpty()) return false
+        if (matching.size > 1 && matching.any { it.promotion != null }) {
+            pendingPromotionFrom = from
+            pendingPromotionTo = to
+            return true
+        }
+        executeMove(matching.first())
+        return true
     }
 
     fun confirmPromotion(type: ChessPieceType) {
@@ -1733,6 +1766,11 @@ fun ChessScreen(
                     }
 
                     val frameCorner = if (palette.isClassicWood) 10.dp else 14.dp
+                    // Desktop: фигуру несут за курсором с тем же захватом, с каким её взяли
+                    var dragFrom by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+                    var dragPos by remember { mutableStateOf(Offset.Zero) }
+                    var grabDelta by remember { mutableStateOf(Offset.Zero) }
+                    var boardPx by remember { mutableStateOf(0) }
                     Box(
                         modifier = Modifier
                             .size(boardSide)
@@ -1746,18 +1784,43 @@ fun ChessScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .clip(RoundedCornerShape(6.dp))
-                                .pointerInput(engine.mode, engine.status, flipBoard) {
-                                    detectTapGestures { offset ->
-                                        val cellPx = size.width / CHESS_BOARD_SIZE.toFloat()
-                                        val dispCol = (offset.x / cellPx).toInt().coerceIn(0, CHESS_BOARD_SIZE - 1)
-                                        val dispRow = (offset.y / cellPx).toInt().coerceIn(0, CHESS_BOARD_SIZE - 1)
-                                        val row = flipBoardCoord(dispRow, flipBoard)
-                                        val col = flipBoardCoord(dispCol, flipBoard)
+                                .testTag("chess-board")
+                                .onSizeChanged { boardPx = it.width }
+                                .boardDrag(
+                                    cellAt = { offset ->
+                                        if (boardPx <= 0) {
+                                            null
+                                        } else {
+                                            val cellPx = boardPx / CHESS_BOARD_SIZE.toFloat()
+                                            val dispCol = (offset.x / cellPx).toInt().coerceIn(0, CHESS_BOARD_SIZE - 1)
+                                            val dispRow = (offset.y / cellPx).toInt().coerceIn(0, CHESS_BOARD_SIZE - 1)
+                                            flipBoardCoord(dispRow, flipBoard) to flipBoardCoord(dispCol, flipBoard)
+                                        }
+                                    },
+                                    canPickUp = { row, col -> engine.canPickUp(row, col) },
+                                    onTap = { row, col ->
                                         if (engine.onSquareTap(row, col)) {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
+                                    },
+                                    onDrop = { fromRow, fromCol, toRow, toCol ->
+                                        if (engine.onSquareDrop(fromRow, fromCol, toRow, toCol)) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    },
+                                    onDrag = { from, position ->
+                                        if (from != null && dragFrom != from) {
+                                            val cellPx = boardPx / CHESS_BOARD_SIZE.toFloat()
+                                            grabDelta = position - Offset(
+                                                (flipBoardCoord(from.second, flipBoard) + 0.5f) * cellPx,
+                                                (flipBoardCoord(from.first, flipBoard) + 0.5f) * cellPx
+                                            )
+                                            engine.onDragStart(from.first, from.second)
+                                        }
+                                        dragFrom = from
+                                        dragPos = position
                                     }
-                                }
+                                )
                         ) {
                             @Suppress("UNUSED_VARIABLE")
                             val v = engine.boardVersion
@@ -1835,7 +1898,7 @@ fun ChessScreen(
 
                                     val piece = engine.position.board[r][c]
                                     val hiddenByAnim = anim != null && (pos == anim.to || pos == anim.rookTo)
-                                    if (piece != null && !hiddenByAnim) {
+                                    if (piece != null && !hiddenByAnim && dragFrom != pos) {
                                         val boost = if (anim == null && pos == engine.selectedPos) 1.07f else 1f
                                         drawChessPiece(
                                             center = Offset((dispC + 0.5f) * cellPx, (dispR + 0.5f) * cellPx),
@@ -1871,6 +1934,17 @@ fun ChessScreen(
                                         }
                                     }
                                 }
+                            }
+
+                            dragFrom?.let { from ->
+                                val piece = engine.position.board[from.first][from.second] ?: return@let
+                                drawChessPiece(
+                                    center = dragPos - grabDelta - Offset(0f, cellPx * 0.06f),
+                                    cellPx = cellPx * 1.12f,
+                                    piece = piece,
+                                    palette = palette,
+                                    alpha = 1f
+                                )
                             }
 
                             if (anim != null) {

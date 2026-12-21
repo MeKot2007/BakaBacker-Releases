@@ -37,7 +37,9 @@ open class Activity : Context() {
     private var resultData: Intent? = null
 
     /** Интент, с которым «открыли» активити; хост задаёт его при создании. */
-    @get:JvmName("intentProp") var intent: Intent? = null
+    @get:JvmName("intentProp")
+    @set:JvmName("intentProp")
+    var intent: Intent? = null
     fun getIntent(): Intent? = intent
 
     /** Содержимое setContent {} — Composition активити; показывается ComponentHost в отдельном окне. */
@@ -45,6 +47,26 @@ open class Activity : Context() {
 
     /** Новый Intent для уже открытой активити (singleTop). */
     open fun onNewIntent(intent: Intent) {}
+
+    /** Заменяет Intent активити (после onNewIntent новый Intent становится текущим). */
+    fun setIntent(intent: Intent) {
+        this.intent = intent
+    }
+
+    /** Желаемая ширина окна активити в точках; 0 — стандартный экран хоста. Применяется при показе окна. */
+    var desktopWindowWidth: Int = 0
+
+    /** Желаемая высота окна активити в точках; 0 — стандартный экран хоста. Применяется при показе окна. */
+    var desktopWindowHeight: Int = 0
+
+    /** Ресурс значка окна активити (mipmap либо drawable); 0 — без особого значка. */
+    var desktopWindowIconResource: Int = 0
+
+    /** Окно активити раскрывается на весь экран без рамки (экран звонящего будильника). Применяется при показе окна. */
+    var desktopWindowFullScreen: Boolean = false
+
+    /** Окно активити держится поверх остальных окон. Применяется при показе окна. */
+    var desktopWindowAlwaysOnTop: Boolean = false
 
     /** Показ окна активити: setContent передаёт Compose-содержимое. */
     internal fun show(content: @androidx.compose.runtime.Composable () -> Unit) {

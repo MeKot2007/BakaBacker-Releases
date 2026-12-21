@@ -51,3 +51,6 @@ data class YouTubeAccountState(
     val isSearching: Boolean = false,
     val searchError: String? = null
 )
+
+/** Страница входа в Google для YouTube Music. */
+const val YOUTUBE_MUSIC_SIGNIN_URL = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"

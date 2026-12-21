@@ -78,3 +78,8 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
+
+tasks.withType<Test>().configureEach {
+    // без предела тестовая машина берёт четверть ОЗУ машины; проверкам движков хватает 2 ГБ
+    maxHeapSize = "2g"
+}

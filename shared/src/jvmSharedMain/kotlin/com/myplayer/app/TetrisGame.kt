@@ -79,9 +79,12 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,13 +110,15 @@ private const val KEY_PIECE_ROT = "tetris_saved_piece_rot"
 private const val KEY_PIECE_X = "tetris_saved_piece_x"
 private const val KEY_PIECE_Y = "tetris_saved_piece_y"
 private const val KEY_NEXT_TYPE = "tetris_saved_next_type"
+private const val KEY_HOLD_TYPE = "tetris_saved_hold_type"
+private const val KEY_HOLD_USED = "tetris_saved_hold_used"
 private const val KEY_SCORE = "tetris_saved_score"
 private const val KEY_LINES = "tetris_saved_lines"
 private const val KEY_LEVEL = "tetris_saved_level"
 
-private data class Cell(val x: Int, val y: Int)
+internal data class Cell(val x: Int, val y: Int)
 
-private enum class TetrominoType(
+internal enum class TetrominoType(
     val colorId: Int,
     val color: Color,
     val rotations: List<List<Cell>>
@@ -194,7 +199,7 @@ private enum class TetrominoType(
     }
 }
 
-private data class ActivePiece(
+internal data class ActivePiece(
     val type: TetrominoType,
     val rotation: Int = 0,
     val x: Int = 3,
@@ -203,10 +208,12 @@ private data class ActivePiece(
     fun cells(): List<Cell> = type.rotations[rotation].map { Cell(x + it.x, y + it.y) }
 }
 
-private data class TetrisState(
+internal data class TetrisState(
     val board: List<List<Int>>,
     val currentPiece: ActivePiece,
     val nextType: TetrominoType,
+    val holdType: TetrominoType? = null,
+    val holdUsed: Boolean = false,
     val score: Int = 0,
     val highScore: Int = 0,
     val lines: Int = 0,
@@ -215,7 +222,7 @@ private data class TetrisState(
     val isGameOver: Boolean = false
 )
 
-private data class TetrisClearSpark(
+internal data class TetrisClearSpark(
     val row: Int,
     val colFrac: Float,
     val vx: Float,
@@ -225,7 +232,7 @@ private data class TetrisClearSpark(
     val isSparkStreak: Boolean = true
 )
 
-private data class TetrisLineClearAnim(
+internal data class TetrisLineClearAnim(
     val id: Int,
     val clearedRows: List<Int>,
     val boardBeforeClear: List<List<Int>>,
@@ -233,7 +240,7 @@ private data class TetrisLineClearAnim(
     val isTetris: Boolean
 )
 
-private data class TetrisHardDropDust(
+internal data class TetrisHardDropDust(
     val colFrac: Float,
     val row: Int,
     val vx: Float,
@@ -241,7 +248,7 @@ private data class TetrisHardDropDust(
     val sizeFrac: Float
 )
 
-private data class TetrisHardDropImpact(
+internal data class TetrisHardDropImpact(
     val id: Int,
     val cells: List<Cell>,
     val startY: Int,
@@ -251,20 +258,20 @@ private data class TetrisHardDropImpact(
     val dust: List<TetrisHardDropDust>
 )
 
-private data class TetrisLockFlash(
+internal data class TetrisLockFlash(
     val id: Int,
     val cells: List<Cell>,
     val colorId: Int
 )
 
-private data class TetrisBannerEvent(
+internal data class TetrisBannerEvent(
     val id: Int,
     val title: String,
     val subtitle: String,
     val isTetris: Boolean
 )
 
-private object TetrisSession {
+internal object TetrisSession {
     private var engine: TetrisEngine? = null
 
     fun getOrCreate(context: Context): TetrisEngine {
@@ -272,7 +279,7 @@ private object TetrisSession {
     }
 }
 
-private class TetrisEngine(context: Context) {
+internal class TetrisEngine(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(TETRIS_PREFS, Context.MODE_PRIVATE)
     private val bag = ArrayDeque<TetrominoType>()
@@ -331,6 +338,9 @@ private class TetrisEngine(context: Context) {
         val lines = prefs.getInt(KEY_LINES, 0).coerceAtLeast(0)
         val level = prefs.getInt(KEY_LEVEL, 1).coerceAtLeast(1)
         val savedBest = prefs.getInt(KEY_HIGH_SCORE, 0).coerceAtLeast(score)
+        // отложенная фигура сохраняется вместе с партией
+        val holdType = TetrominoType.entries.firstOrNull { it.name == prefs.getString(KEY_HOLD_TYPE, null) }
+        val holdUsed = holdType != null && prefs.getBoolean(KEY_HOLD_USED, false)
         val piece = ActivePiece(type = pieceType, rotation = rot, x = px, y = py)
 
         if (!canPlace(board, piece)) return createInitialState()
@@ -340,6 +350,8 @@ private class TetrisEngine(context: Context) {
             board = board,
             currentPiece = piece,
             nextType = nextType,
+            holdType = holdType,
+            holdUsed = holdUsed,
             score = score,
             highScore = savedBest,
             lines = lines,
@@ -444,6 +456,26 @@ private class TetrisEngine(context: Context) {
             }
         }
         return false
+    }
+
+    /**
+     * Отложить фигуру в холд: на поле приходит запасная (или следующая, если холд пуст).
+     * Один раз до блокировки фигуры — как в классическом Тетрисе.
+     */
+    fun hold(): Boolean {
+        val s = state
+        if (s.isPaused || s.isGameOver || activeLineClear != null || s.holdUsed) return false
+        val current = s.currentPiece.type
+        val incomingType = s.holdType ?: s.nextType
+        val incoming = ActivePiece(type = incomingType, rotation = 0, x = 3, y = 0)
+        if (!canPlace(s.board, incoming)) return false
+        state = s.copy(
+            currentPiece = incoming,
+            nextType = if (s.holdType == null) nextFromBag() else s.nextType,
+            holdType = current,
+            holdUsed = true
+        )
+        return true
     }
 
     fun softDrop(): Boolean {
@@ -558,6 +590,7 @@ private class TetrisEngine(context: Context) {
             board = newBoard,
             currentPiece = spawned,
             nextType = upcoming,
+            holdUsed = false,
             score = newScore,
             highScore = newBest,
             lines = newLines,
@@ -653,6 +686,8 @@ private class TetrisEngine(context: Context) {
             .putInt(KEY_PIECE_X, s.currentPiece.x)
             .putInt(KEY_PIECE_Y, s.currentPiece.y)
             .putString(KEY_NEXT_TYPE, s.nextType.name)
+            .putString(KEY_HOLD_TYPE, s.holdType?.name.orEmpty())
+            .putBoolean(KEY_HOLD_USED, s.holdUsed)
             .putInt(KEY_SCORE, s.score)
             .putInt(KEY_LINES, s.lines)
             .putInt(KEY_LEVEL, s.level)
@@ -781,7 +816,30 @@ fun TetrisScreen(
 
     val controlsEnabled = !state.isPaused && !state.isGameOver
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // клавиатура (Desktop): ←/→ или A/D — сдвиг, ↑/X — поворот, ↓/S — мягкий сброс, Space — сброс,
+    // C или Shift — холд, P — пауза
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys {
+                when {
+                    it.pressed(Key.DirectionLeft, Key.A) -> controlsEnabled && engine.moveHorizontal(-1)
+                    it.pressed(Key.DirectionRight, Key.D) -> controlsEnabled && engine.moveHorizontal(1)
+                    it.pressed(Key.DirectionUp, Key.X) -> controlsEnabled && engine.rotate()
+                    it.pressed(Key.DirectionDown, Key.S) -> controlsEnabled && engine.softDrop()
+                    it.pressed(Key.Spacebar) -> {
+                        if (controlsEnabled) engine.hardDrop()
+                        true
+                    }
+                    it.pressed(Key.C, Key.ShiftLeft, Key.ShiftRight) -> controlsEnabled && engine.hold()
+                    it.pressed(Key.P) -> {
+                        if (!state.isGameOver) engine.togglePause()
+                        true
+                    }
+                    else -> false
+                }
+            }
+    ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = palette.screenBg
@@ -887,6 +945,15 @@ fun TetrisScreen(
                         }
                         TetrisStatCell("Рекорд", state.highScore.toString(), palette.textPrimary, palette.textMuted)
                         TetrisStatCell("Ур. ${state.level}", "${state.lines} лин.", palette.textPrimary, palette.textMuted)
+                        // холд: отложенная фигура; щелчок по окошку откладывает текущую
+                        if (AppPlatform.current.handlesGameKeys) {
+                            TetrisPiecePreview(
+                                label = "Холд",
+                                type = state.holdType,
+                                palette = palette,
+                                modifier = Modifier.clickable(enabled = controlsEnabled && !state.holdUsed) { engine.hold() }
+                            )
+                        }
                         NextPiecePreview(nextType = state.nextType, palette = palette)
                     }
 
@@ -1708,12 +1775,20 @@ private fun TetrisStatCell(label: String, value: String, valueColor: Color, labe
 }
 
 @Composable
-private fun NextPiecePreview(nextType: TetrominoType, palette: TetrisThemePalette) {
-    val cells = nextType.rotations[0]
-    val pieceColor = palette.colorForId(nextType.colorId)
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun NextPiecePreview(nextType: TetrominoType, palette: TetrisThemePalette) =
+    TetrisPiecePreview(label = "Далее", type = nextType, palette = palette)
+
+/** Окошко с фигурой («Далее», «Холд»); null — там пока ничего нет. */
+@Composable
+private fun TetrisPiecePreview(label: String, type: TetrominoType?, palette: TetrisThemePalette, modifier: Modifier = Modifier) {
+    val cells = type?.rotations[0]
+    val pieceColor = type?.let { palette.colorForId(it.colorId) } ?: palette.textMuted
+    Row(
+        modifier = modifier.semantics { contentDescription = "$label: ${type?.name ?: "пусто"}" },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         Text(
-            text = "Далее",
+            text = label,
             style = MaterialTheme.typography.labelSmall,
             color = palette.textMuted
         )
@@ -1727,6 +1802,16 @@ private fun NextPiecePreview(nextType: TetrominoType, palette: TetrisThemePalett
             contentAlignment = Alignment.Center
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                if (cells == null) {
+                    // пустой холд: тусклая черта вместо фигуры
+                    drawLine(
+                        color = pieceColor.copy(alpha = 0.55f),
+                        start = Offset(size.width * 0.28f, size.height / 2f),
+                        end = Offset(size.width * 0.72f, size.height / 2f),
+                        strokeWidth = 2f
+                    )
+                    return@Canvas
+                }
                 val minX = cells.minOf { it.x }
                 val maxX = cells.maxOf { it.x }
                 val minY = cells.minOf { it.y }

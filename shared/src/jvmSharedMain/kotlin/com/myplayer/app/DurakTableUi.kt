@@ -297,6 +297,9 @@ private class DurakLayoutGeometry(private val density: Density) {
 
     fun handTopLeftOverlay(): Offset = handBoundsOverlay()?.topLeft ?: Offset.Zero
 
+    /** Ширина контейнера руки в координатах overlay — по ней строится веер. */
+    fun handWidthOverlay(): Float = handBoundsOverlay()?.width ?: 0f
+
     fun handCenterOverlay(): Offset? = handBoundsOverlay()?.let {
         Offset(it.center.x, it.top + it.height * 0.55f)
     }
@@ -526,6 +529,12 @@ private data class DurakFlightCard(
 
 // ==================== Игровой стол (единый overlay + draw-phase анимации без рывков) ====================
 
+/** Клинч для проверок: центр карты руки в координатах окна — карты веера стоят в graphicsLayer. */
+internal object DurakHandProbe {
+    @Volatile
+    var centreOf: ((String) -> Offset?)? = null
+}
+
 @Composable
 fun DurakTableScreen(
     view: DurakClientView,
@@ -640,6 +649,27 @@ fun DurakTableScreen(
     }
     val latestHiddenHandIds by rememberUpdatedState(hiddenHandCardIds)
     val latestPeekedCardKey by rememberUpdatedState(peekedCardKey)
+
+    // Карты веера расставлены в graphicsLayer: по их семантике не попасть, проверка спрашивает у стола
+    DisposableEffect(Unit) {
+        DurakHandProbe.centreOf = { cardId ->
+            val hand = latestView.myHand
+            val idx = hand.indexOfFirst { it.id == cardId }
+            if (idx < 0) {
+                null
+            } else {
+                val fallback = computeHandCardLayout(idx, hand.size, geometry.handWidthOverlay(), cardMetrics)
+                val anim = handCardAnimRegistry[cardId]
+                val x = anim?.x?.value ?: fallback.xPx
+                val y = anim?.y?.value ?: fallback.yPx
+                geometry.handTopLeftOverlay() + Offset(
+                    x + with(cardMetrics) { HAND_CARD_WIDTH_DP.dp.toPx() } * 0.5f,
+                    y + with(cardMetrics) { HAND_CARD_HEIGHT_DP.dp.toPx() } * 0.5f
+                )
+            }
+        }
+        onDispose { DurakHandProbe.centreOf = null }
+    }
 
     val defenseOffsetPx = with(cardMetrics) { TABLE_DEFENSE_OFFSET_DP.dp.toPx() }
     val hitMarginPx = with(cardMetrics) { 20.dp.toPx() }
@@ -1116,6 +1146,33 @@ fun DurakTableScreen(
         snapBackDraggedCard(drag)
     }
 
+    /** Двойной клик по карте руки (Desktop): сразу ходит ею — отбивает, переводит или атакует. */
+    fun playCardImmediately(card: DurakCard, cardTopLeftInHand: Offset) {
+        val curView = latestView
+        if (latestInputLocked || curView.phase != DurakPhase.PLAYING || card.id in latestHiddenHandIds) return
+        val handTopLeft = geometry.handTopLeftOverlay()
+        val corner = handTopLeft + cardTopLeftInHand
+        val snap = DragCommitSnapshot(
+            card = card,
+            overlayTopLeft = corner,
+            originOverlayTopLeft = corner,
+            widthPx = with(cardMetrics) { HAND_CARD_WIDTH_DP.dp.toPx() },
+            heightPx = with(cardMetrics) { HAND_CARD_HEIGHT_DP.dp.toPx() }
+        )
+        val tableSize = curView.table.size
+        if (curView.isMyDefense && !curView.defenderTaking) {
+            val slot = curView.table.indexOfFirst { it.defense == null && card.beats(it.attack, curView.trumpSuit) }
+            if (slot >= 0 && onDefendCard(card, slot)) {
+                launchSeamlessDropToTableFlight(snap, slot, tableSize, isDefense = true)
+            } else if (curView.canITransferCard(card) && onTransferCard(card)) {
+                launchSeamlessDropToTableFlight(snap, tableSize, tableSize + 1, isDefense = false)
+            }
+        } else if (curView.canIPlayAttackCard(card) && onAttackCard(card)) {
+            launchSeamlessDropToTableFlight(snap, tableSize, tableSize + 1, isDefense = false)
+        }
+    }
+
+    val latestPlayCard by rememberUpdatedState(::playCardImmediately)
     val latestCommitDragged by rememberUpdatedState(::commitDraggedCard)
     val latestSnapBackDragged by rememberUpdatedState(::snapBackDraggedCard)
 
@@ -1598,6 +1655,8 @@ fun DurakTableScreen(
             }
 
             // 3. Изогнутый веер руки: жесты обрабатываются на статичном контейнере (без петли координат!)
+            // На Desktop двойной клик по карте сразу ходит ею
+            val doubleClickPlay = AppPlatform.current.handlesGameKeys
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1606,7 +1665,7 @@ fun DurakTableScreen(
                         geometry.updateHand(coords)
                     }
                     // Ключ — масштаб карт: при повороте/изменении размера жесты пересчитывают px заново
-                    .pointerInput(cardScale) {
+                    .pointerInput(cardScale, doubleClickPlay) {
                         val cardWPx = with(cardMetrics) { HAND_CARD_WIDTH_DP.dp.toPx() }
                         val cardHPx = with(cardMetrics) { HAND_CARD_HEIGHT_DP.dp.toPx() }
                         val halfW = cardWPx * 0.5f
@@ -1652,6 +1711,8 @@ fun DurakTableScreen(
                             return null
                         }
 
+                        var lastTapCardId: String? = null
+                        var lastTapTimeMs = 0L
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             if (latestInputLocked) return@awaitEachGesture
@@ -1671,6 +1732,7 @@ fun DurakTableScreen(
                             var dragStarted = false
                             var cancelled = false
                             var dragCompleted = false
+                            var releaseTimeMs = 0L
 
                             try {
                                 while (true) {
@@ -1686,6 +1748,7 @@ fun DurakTableScreen(
                                     }
                                     if (!change.pressed) {
                                         if (dragStarted) change.consume()
+                                        releaseTimeMs = change.uptimeMillis
                                         break
                                     }
                                     val pos = change.position
@@ -1742,7 +1805,16 @@ fun DurakTableScreen(
                                         dragController.clearDrag()
                                     }
                                 } else if (!cancelled && !latestInputLocked && hitCard.id !in latestHiddenHandIds) {
-                                    peekedCardKey = if (latestPeekedCardKey == hitCard.id) null else hitCard.id
+                                    val isDoubleClick = doubleClickPlay && lastTapCardId == hitCard.id &&
+                                        releaseTimeMs - lastTapTimeMs <= viewConfiguration.doubleTapTimeoutMillis
+                                    lastTapCardId = if (isDoubleClick) null else hitCard.id
+                                    lastTapTimeMs = releaseTimeMs
+                                    peekedCardKey = null
+                                    if (isDoubleClick) {
+                                        latestPlayCard?.invoke(hitCard, cardTopLeftInHand)
+                                    } else {
+                                        peekedCardKey = if (latestPeekedCardKey == hitCard.id) null else hitCard.id
+                                    }
                                 }
                             } finally {
                                 if (dragStarted && !dragCompleted) {

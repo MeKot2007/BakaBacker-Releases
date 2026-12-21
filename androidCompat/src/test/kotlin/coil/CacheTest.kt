@@ -71,6 +71,23 @@ class CacheTest {
     }
 
     @Test
+    fun diskCacheKeepsWriteOrderWithinOneMillisecond() {
+        val cache = DiskCache.Builder()
+            .directory(tempDir())
+            .maxSizeBytes(1_000_000L)
+            .build()
+        val keys = (1..50).map { "k$it" }
+        keys.forEach { cache.put(it, ByteArray(100)) }
+        // имя файла кэша — SHA-256 ключа
+        val stamps = keys.map { key ->
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+            File(cache.directory, digest.joinToString("") { "%02x".format(it) }).lastModified()
+        }
+        assertEquals(stamps.size, stamps.toSet().size, "метки времени разных записей не совпадают")
+        assertEquals(stamps.sorted(), stamps, "метки растут в порядке записи")
+    }
+
+    @Test
     fun diskCacheRejectsEmptyData() {
         val cache = DiskCache.Builder()
             .directory(tempDir())

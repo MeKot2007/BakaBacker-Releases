@@ -15,13 +15,15 @@ import com.myplayer.app.compat.DesktopBackDispatcher
  * Как и на Android: последний добавленный включённый BackHandler имеет приоритет; при
  * enabled = false колбэк пропускается, при выходе из композиции колбэк снимается.
  *
- * Хост доставляет нажатие Esc через DesktopBackDispatcher.dispatchBack().
+ * Нажатие Esc приходит из окна Compose через com.myplayer.app.compat.ComposeBackBridge: диалоги
+ * и меню, открытые позже этого экрана, закрываются первыми. Программно «назад» доставляется
+ * через DesktopBackDispatcher.dispatchBack().
  */
 @Composable
 fun BackHandler(enabled: Boolean = true, onBack: () -> Unit) {
     val currentOnBack by rememberUpdatedState(onBack)
     val callback = remember {
-        DesktopBackDispatcher.addCallback(enabled = true) { currentOnBack() }
+        DesktopBackDispatcher.addCallback(enabled = enabled) { currentOnBack() }
     }
     SideEffect { callback.isEnabled = enabled }
     DisposableEffect(callback) {

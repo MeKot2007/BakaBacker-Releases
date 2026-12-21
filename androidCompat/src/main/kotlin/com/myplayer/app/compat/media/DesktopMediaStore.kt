@@ -97,17 +97,40 @@ internal object DesktopMediaStore {
     }
 
     /** true, если URI адресует один элемент (…/<kind>/media/<id>). */
-    fun isItemUri(uri: Uri): Boolean = isMediaUri(uri) && collectionKind(uri) != null && ContentUris.parseId(uri) >= 0
+    fun isItemUri(uri: Uri): Boolean = isMediaUri(uri) && collectionKind(uri) != null && itemId(uri) >= 0
 
     private fun itemFor(uri: Uri): Item? {
         if (!isItemUri(uri)) return null
         ensureLoaded()
-        val id = ContentUris.parseId(uri)
+        val id = itemId(uri)
         return synchronized(lock) { items[id] }
     }
 
+    /** Числовой id в конце URI либо -1: у коллекции (…/audio/media) id нет, и parseId там бросает исключение. */
+    private fun itemId(uri: Uri): Long = segments(uri).lastOrNull()?.toLongOrNull() ?: -1L
+
     /** Файл элемента по URI (для openInputStream/openOutputStream/openFileDescriptor). */
-    fun fileFor(uri: Uri): File? = itemFor(uri)?.file ?: libraryRow(ContentUris.parseId(uri))?.path?.let { File(it) }
+    fun fileFor(uri: Uri): File? {
+        if (isAlbumArtUri(uri)) return albumArt(itemId(uri))
+        val id = itemId(uri)
+        return itemFor(uri)?.file ?: libraryRow(id)?.path?.let { File(it) }
+    }
+
+    /** content://media/external/audio/albumart/<albumId> — обложка альбома (тот же адрес, что на Android). */
+    private fun isAlbumArtUri(uri: Uri): Boolean {
+        val path = segments(uri)
+        return path.size == 4 && (path[0] == EXTERNAL || path[0] == INTERNAL) && path[1] == "audio" && path[2] == "albumart"
+    }
+
+    private fun albumArt(albumId: Long): File? {
+        val provider = AndroidCompatEnv.mediaAlbumArt ?: return null
+        return runCatching { provider(albumId) }
+            .getOrElse {
+                Log.w(TAG, "Обложка альбома $albumId недоступна", it)
+                null
+            }
+            ?.takeIf { it.isFile }
+    }
 
     fun insert(uri: Uri, values: ContentValues?): Uri? {
         val kind = collectionKind(uri) ?: return null
@@ -170,7 +193,7 @@ internal object DesktopMediaStore {
         ensureLoaded()
         if (isItemUri(uri)) {
             val removed = synchronized(lock) {
-                val id = ContentUris.parseId(uri)
+                val id = itemId(uri)
                 items.remove(id)
             } ?: return 0
             runCatching { if (removed.file.exists()) removed.file.delete() }
@@ -194,17 +217,17 @@ internal object DesktopMediaStore {
             val item = itemFor(uri) ?: return null
             val columns = columnNames(projection, item)
             val cursor = MatrixCursor(columns)
-            cursor.addRow(columns.map { valueFor(it, item) } as Array<Any?>)
+            cursor.addRow(columns.map { valueFor(it, item) }.toTypedArray())
             return cursor
         }
         if (kind == null) return null
         val columns = columnNames(projection, null)
         val cursor = MatrixCursor(columns)
         for (item in synchronized(lock) { items.values.filter { it.kind == kind && !it.pending }.toList() }) {
-            cursor.addRow(columns.map { valueFor(it, item) } as Array<Any?>)
+            cursor.addRow(columns.map { valueFor(it, item) }.toTypedArray())
         }
         if (kind == "audio") {
-            for (row in libraryTracks()) cursor.addRow(columns.map { valueFor(it, row) } as Array<Any?>)
+            for (row in libraryTracks()) cursor.addRow(columns.map { valueFor(it, row) }.toTypedArray())
         }
         return cursor
     }
@@ -230,6 +253,8 @@ internal object DesktopMediaStore {
         MediaStore.SIZE -> File(row.path).length()
         MediaStore.DURATION -> row.durationMs
         MediaStore.IS_MUSIC -> 1
+        MediaStore.ALBUM -> row.album
+        MediaStore.DATE_ADDED, MediaStore.DATE_MODIFIED -> row.dateAdded.takeIf { it > 0L }
         else -> null
     }
 

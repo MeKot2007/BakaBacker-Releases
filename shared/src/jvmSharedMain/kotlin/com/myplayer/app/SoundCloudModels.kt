@@ -63,3 +63,6 @@ data class SoundCloudAccountState(
     val isSearching: Boolean = false,
     val searchError: String? = null
 )
+
+/** Страница входа SoundCloud. */
+const val SOUNDCLOUD_SIGNIN_URL = "https://soundcloud.com/signin"

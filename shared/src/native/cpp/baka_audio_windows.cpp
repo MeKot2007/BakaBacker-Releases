@@ -537,10 +537,13 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nOpen(JNIEnv* env, jobject, jstrin
     return (jlong) (intptr_t) stream;
 }
 
-/** Блокирующая запись: число записанных кадров либо -1 (причина — в nLastError). */
+/**
+ * Блокирующая запись: один цикл «событие → буфер». Возвращает число принятых кадров
+ * (может быть меньше запрошенного) либо -1 (причина — в nLastError).
+ */
 JNIEXPORT jint JNICALL
-Java_com_myplayer_app_audio_NativeAudioBridge_nWriteFully(JNIEnv* env, jobject, jlong handle, jbyteArray data,
-                                                          jint offset, jint length) {
+Java_com_myplayer_app_audio_NativeAudioBridge_nWrite(JNIEnv* env, jobject, jlong handle, jbyteArray data,
+                                                     jint offset, jint length) {
     Stream* stream = (Stream*) (intptr_t) handle;
     if (!stream) return -1;
     std::lock_guard<std::mutex> lock(stream->mutex);
@@ -592,9 +595,10 @@ Java_com_myplayer_app_audio_NativeAudioBridge_nWriteFully(JNIEnv* env, jobject, 
         if (stream->exclusive) stream->bufferedPeriods++;
         // следующая порция пишется только после события: движок освобождает буфер периодами
         stream->waitForEvent = true;
+        break;
     }
     env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
-    if (!ok || done < frames) {
+    if (!ok) {
         setError(error.empty() ? "Устройство вывода остановлено" : error);
         return -1;
     }

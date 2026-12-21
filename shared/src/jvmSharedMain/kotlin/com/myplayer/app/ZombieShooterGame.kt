@@ -72,6 +72,9 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -379,6 +382,9 @@ class ZombieShooterEngine(
     var aimInputY: Float = 0f
     var manualFiring: Boolean = false
 
+    /** Прицел мышью (Desktop): направление задано, но без [manualFiring] выстрела нет. */
+    var pointerAiming: Boolean = false
+
     val zombies = ArrayList<ZombieEntity>(64)
     val bullets = ArrayList<BulletEntity>(96)
     val acidSpits = ArrayList<AcidSpitEntity>(32)
@@ -569,7 +575,7 @@ class ZombieShooterEngine(
         var shouldShoot = false
         if (aimMag > 0.18f) {
             playerAngle = atan2(aimInputY, aimInputX)
-            shouldShoot = manualFiring || aimMag > 0.30f
+            shouldShoot = manualFiring || (aimMag > 0.30f && !pointerAiming)
         } else if (autoAimEnabled) {
             val nearest = findNearestZombie(maxRange = 460f)
             if (nearest != null) {
@@ -1114,7 +1120,7 @@ class ZombieShooterEngine(
     }
 }
 
-private object ZombieSession {
+internal object ZombieSession {
     private var engine: ZombieShooterEngine? = null
 
     fun getOrCreate(context: Context): ZombieShooterEngine {
@@ -1690,6 +1696,14 @@ private fun VirtualJoystick(
     }
 }
 
+/** Слот полосы оружия для клавиш 1–4. */
+private fun weaponSlot(key: Key): Int = when (key) {
+    Key.One -> 0
+    Key.Two -> 1
+    Key.Three -> 2
+    else -> 3
+}
+
 // ==================== Основной экран «Зомби-шутер» ====================
 
 @Composable
@@ -1728,6 +1742,49 @@ fun ZombieShooterScreen(
     var bannerTextState by remember { mutableStateOf(engine.waveBannerText) }
     var weaponHudNonce by remember { mutableIntStateOf(0) }
     val frameTickState = remember { mutableIntStateOf(0) }
+
+    // Desktop: клавиатура и мышь вместо стиков
+    val keyboardControl = AppPlatform.current.handlesGameKeys
+    val keys = remember { MoveKeys() }
+    val aim = remember { MouseAim() }
+
+    /** Курсор над ареной задаёт направление; с включённым автоприцелом мышь вмешивается, только пока жата ЛКМ. */
+    fun refreshAim() {
+        val cursor = aim.normalized ?: return
+        val dx = cursor.x * ZombieShooterEngine.WORLD_W - engine.playerX
+        val dy = cursor.y * ZombieShooterEngine.WORLD_H - engine.playerY
+        val len = hypot(dx, dy)
+        engine.pointerAiming = true
+        if (len < 0.001f || (engine.autoAimEnabled && !aim.firing)) {
+            engine.aimInputX = 0f
+            engine.aimInputY = 0f
+        } else {
+            engine.aimInputX = dx / len
+            engine.aimInputY = dy / len
+        }
+        engine.manualFiring = aim.firing
+    }
+
+    fun refreshMoveInput() {
+        engine.moveInputX = keys.x
+        engine.moveInputY = keys.y
+    }
+
+    fun selectWeapon(weapon: ZombieWeapon) {
+        if (engine.selectWeapon(weapon)) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            activeWeaponState = weapon
+            weaponHudNonce++
+        }
+    }
+
+    /** Колесо мыши перебирает оружие, которое есть (пистолет или патроны). */
+    fun cycleWeapon(forward: Boolean) {
+        val available = ZombieWeapon.entries.filter { it == ZombieWeapon.PISTOL || engine.ammoFor(it) > 0 }
+        if (available.size < 2) return
+        val index = available.indexOf(engine.currentWeapon).coerceAtLeast(0)
+        selectWeapon(available[(index + if (forward) 1 else available.size - 1) % available.size])
+    }
 
     fun syncHudFromEngine() {
         statusState = engine.status
@@ -1778,6 +1835,11 @@ fun ZombieShooterScreen(
                 lastNanos = nanos
 
                 val events = engine.step(dt)
+                // игрок сдвинулся — прицел следует за курсором, а не за старым направлением
+                if (keyboardControl) {
+                    refreshAim()
+                    refreshMoveInput()
+                }
                 for (ev in events) {
                     when (ev) {
                         ZombieSoundEvent.PICKUP, ZombieSoundEvent.DASH ->
@@ -1814,7 +1876,62 @@ fun ZombieShooterScreen(
     }
 
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .gameKeys(
+                onReleaseAll = {
+                    keys.clear()
+                    refreshMoveInput()
+                    aim.firing = false
+                    engine.manualFiring = false
+                }
+            ) { event ->
+                when {
+                    // 1–4 — оружие из полосы, только с патронами
+                    event.pressed(Key.One, Key.Two, Key.Three, Key.Four) -> {
+                        if (statusState == ZombieGameStatus.RUNNING) selectWeapon(ZombieWeapon.entries[weaponSlot(event.key)])
+                        true
+                    }
+                    // Пробел и Shift — рывок; на заставке и после гибели Пробел начинает забег
+                    event.pressed(Key.Spacebar, Key.ShiftLeft, Key.ShiftRight) -> {
+                        when (statusState) {
+                            ZombieGameStatus.RUNNING -> if (engine.triggerDash()) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            ZombieGameStatus.READY, ZombieGameStatus.GAME_OVER -> if (event.key == Key.Spacebar) startFreshRun()
+                            else -> Unit
+                        }
+                        true
+                    }
+                    // E или Tab — автоприцел
+                    event.pressed(Key.E, Key.Tab) -> {
+                        autoAimState = !autoAimState
+                        engine.autoAimEnabled = autoAimState
+                        refreshAim()
+                        true
+                    }
+                    // P — пауза и продолжение, Enter — старт и продолжение
+                    event.pressed(Key.P, Key.Enter) -> {
+                        when (statusState) {
+                            ZombieGameStatus.RUNNING -> if (event.key == Key.P) {
+                                engine.pause()
+                                syncHudFromEngine()
+                            }
+                            ZombieGameStatus.PAUSED -> {
+                                engine.togglePause()
+                                syncHudFromEngine()
+                            }
+                            ZombieGameStatus.READY, ZombieGameStatus.GAME_OVER -> if (event.key == Key.Enter) startFreshRun()
+                        }
+                        true
+                    }
+                    keys.onKey(event) -> {
+                        refreshMoveInput()
+                        true
+                    }
+                    else -> false
+                }
+            },
         color = palette.screenBg
     ) {
         AdaptiveGameScaffold(
@@ -2048,17 +2165,26 @@ fun ZombieShooterScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    VirtualJoystick(
-                        sizeDp = 114.dp,
-                        baseColor = palette.barBg,
-                        ringColor = palette.borderColor.copy(alpha = 0.55f),
-                        knobColor = palette.accent,
-                        centerIcon = Icons.Rounded.MyLocation,
-                        iconTint = palette.textMuted,
-                        enabled = controlsActive
-                    ) { x, y, _ ->
-                        engine.moveInputX = x
-                        engine.moveInputY = y
+                    if (keyboardControl) {
+                        GameKeyHints(
+                            hints = listOf("WASD" to "движение", "Пробел" to "рывок"),
+                            capColor = palette.screenBg,
+                            borderColor = palette.borderColor,
+                            textColor = palette.textMuted
+                        )
+                    } else {
+                        VirtualJoystick(
+                            sizeDp = 114.dp,
+                            baseColor = palette.barBg,
+                            ringColor = palette.borderColor.copy(alpha = 0.55f),
+                            knobColor = palette.accent,
+                            centerIcon = Icons.Rounded.MyLocation,
+                            iconTint = palette.textMuted,
+                            enabled = controlsActive
+                        ) { x, y, _ ->
+                            engine.moveInputX = x
+                            engine.moveInputY = y
+                        }
                     }
 
                     Column(
@@ -2130,18 +2256,27 @@ fun ZombieShooterScreen(
                         }
                     }
 
-                    VirtualJoystick(
-                        sizeDp = 114.dp,
-                        baseColor = palette.barBg,
-                        ringColor = activeWeaponState.tracerColor.copy(alpha = 0.55f),
-                        knobColor = activeWeaponState.tracerColor,
-                        centerIcon = Icons.Rounded.GpsFixed,
-                        iconTint = palette.textMuted,
-                        enabled = controlsActive
-                    ) { x, y, active ->
-                        engine.aimInputX = x
-                        engine.aimInputY = y
-                        engine.manualFiring = active
+                    if (keyboardControl) {
+                        GameKeyHints(
+                            hints = listOf("ЛКМ" to "огонь", "1–4" to "оружие", "E" to "автоприцел", "P" to "пауза"),
+                            capColor = palette.screenBg,
+                            borderColor = palette.borderColor,
+                            textColor = palette.textMuted
+                        )
+                    } else {
+                        VirtualJoystick(
+                            sizeDp = 114.dp,
+                            baseColor = palette.barBg,
+                            ringColor = activeWeaponState.tracerColor.copy(alpha = 0.55f),
+                            knobColor = activeWeaponState.tracerColor,
+                            centerIcon = Icons.Rounded.GpsFixed,
+                            iconTint = palette.textMuted,
+                            enabled = controlsActive
+                        ) { x, y, active ->
+                            engine.aimInputX = x
+                            engine.aimInputY = y
+                            engine.manualFiring = active
+                        }
                     }
                 }
             }
@@ -2162,6 +2297,22 @@ fun ZombieShooterScreen(
                         .size(width = arenaW, height = arenaH)
                         .clip(RoundedCornerShape(16.dp))
                         .border(1.8.dp, palette.borderColor, RoundedCornerShape(16.dp))
+                        .testTag("zombie-arena")
+                        .mouseAim(
+                            enabled = statusState == ZombieGameStatus.RUNNING,
+                            onAim = { pos, arenaSize ->
+                                aim.position = pos
+                                aim.size = arenaSize
+                                refreshAim()
+                            },
+                            onFire = { firing ->
+                                aim.firing = firing
+                                refreshAim()
+                            }
+                        )
+                        .mouseWheel(enabled = statusState == ZombieGameStatus.RUNNING) { delta ->
+                            cycleWeapon(forward = delta > 0f)
+                        }
                 ) {
                     ZombieArenaCanvas(
                         engine = engine,
@@ -2261,7 +2412,11 @@ fun ZombieShooterScreen(
                                 )
                                 Text(
                                     text = when {
-                                        isReady -> "Левый стик — движение, правый — прицел и огонь.\nСобирай ящики с пушками, аптечками и щитом!"
+                                        isReady -> if (keyboardControl) {
+                                            "WASD — движение, мышь — прицел, ЛКМ — огонь.\nСобирай ящики с пушками, аптечками и щитом!"
+                                        } else {
+                                            "Левый стик — движение, правый — прицел и огонь.\nСобирай ящики с пушками, аптечками и щитом!"
+                                        }
                                         isOver -> "Волна: $waveState • Убито: ${engine.killsThisRun}\nСчёт: $scoreState • Рекорд: $bestScoreState"
                                         else -> "Волна: $waveState • Счёт: $scoreState"
                                     },

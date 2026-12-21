@@ -50,3 +50,6 @@ data class YandexAccountState(
     val searchError: String? = null,
     val isWaveLoading: Boolean = false
 )
+
+/** Страница авторизации OAuth Яндекс Музыки: после входа браузер показывает адрес с access_token. */
+const val YANDEX_OAUTH_AUTHORIZE_URL = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"

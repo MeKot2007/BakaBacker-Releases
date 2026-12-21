@@ -1,0 +1,137 @@
+name: Desktop port
+
+# Проверки и упаковка Desktop-порта Baka Backer на Windows и Linux.
+#
+# Запускается вручную (кнопка «Run workflow»), а также для push и pull request в ветку desktop-port.
+# На основную ветку не вешаем: каждая сборка качает зависимости и компилирует общий модуль.
+#
+# Задачи Gradle разнесены по шагам и идут по одной: две компиляции Kotlin общего модуля
+# (Android и Desktop) в одном запуске не помещаются в память демона.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [desktop-port]
+  pull_request:
+    branches: [desktop-port]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-port-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.name }} · tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            gradle: ./gradlew
+          - name: Windows
+            os: windows-latest
+            gradle: .\gradlew.bat
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Экранные тесты рисуют сцену Compose через OpenGL: на Linux-образе нет дисплея, даём виртуальный.
+      - name: Virtual display
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      # Общий код на Android-таргете: нужна установка Android SDK, которая на образе Linux есть заранее.
+      # Для Desktop-порта это бонусная проверка, поэтому на Windows она не обязательна.
+      - name: Shared code tests on the Android target
+        if: runner.os == 'Linux'
+        run: xvfb-run -a ${{ matrix.gradle }} :shared:testAndroidHostTest --no-daemon --max-workers=2 --console=plain
+
+      - name: Compatibility layer tests
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}${{ matrix.gradle }} :androidCompat:test --no-daemon --max-workers=2 --console=plain
+
+      # Приёмочная команда порта: прогоняет и все проверки общего кода для Desktop
+      - name: Desktop tests (acceptance check)
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}${{ matrix.gradle }} :desktopApp:check --no-daemon --max-workers=2 --console=plain
+
+      - name: Test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.name }}
+          if-no-files-found: ignore
+          path: |
+            shared/build/test-results/**/TEST-*.xml
+            androidCompat/build/test-results/**/TEST-*.xml
+
+  package:
+    name: ${{ matrix.name }} · package
+    needs: tests
+    runs-on: ${{ matrix.os }}
+    # Нативный аудиомост на Windows ещё не собирался ни разу: упаковка должна показать результат,
+    # а не блокировать остальные отчёты. Как только Windows-сборка станет зелёной, строку снимаем.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            gradle: ./gradlew
+          - name: Windows
+            os: windows-latest
+            gradle: .\gradlew.bat
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # appimagetool (его скачивает Compose) на Ubuntu 24.04 хочет libfuse2
+      - name: AppImage runtime dependency
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && (sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2)
+
+      # нативному аудиомосту нужен компилятор C++: на Windows это MSVC из среды разработчика
+      - name: MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Package for the current OS
+        run: ${{ matrix.gradle }} :desktopApp:packageDistributionForCurrentOS --no-daemon --max-workers=2 --console=plain
+
+      # Compose отдаёт под TargetFormat.AppImage только папку app-image от jpackage;
+      # настоящий .AppImage собирает desktopApp/scripts/make-appimage.sh через appimagetool
+      - name: AppImage
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" sh desktopApp/scripts/make-appimage.sh
+
+      - name: Installers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bakabacker-${{ matrix.name }}
+          if-no-files-found: ignore
+          path: |
+            desktopApp/build/compose/binaries/main/deb/*.deb
+            desktopApp/build/compose/binaries/main/appimage/*.AppImage
+            desktopApp/build/compose/binaries/main/msi/*.msi
+            desktopApp/build/compose/binaries/main/exe/*.exe
