@@ -201,6 +201,10 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
+    /** Промежуточные файлы компилятора; ресурсом приложения они стать не должны. */
+    @get:Internal
+    abstract val intermediatesDirectory: DirectoryProperty
+
     @get:Inject
     protected abstract val execOperations: ExecOperations
 
@@ -228,9 +232,7 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
         library.parentFile?.mkdirs()
         val includes = listOf("-I${javaHome.get()}/include", "-I${javaHome.get()}/include/${if (isWindows) "win32" else "linux"}")
         // промежуточные файлы компилятора — вне каталога ресурсов, иначе они уедут в приложение
-        val intermediates = File(
-            File(project.layout.buildDirectory.asFile.get(), "native-audio-intermediates"), library.parentFile?.name ?: ""
-        )
+        val intermediates = File(intermediatesDirectory.get().asFile, library.parentFile?.name ?: "")
         intermediates.mkdirs()
         val candidates: List<List<String>> = if (isWindows) {
             listOf(
@@ -286,6 +288,7 @@ val buildNativeAudioBridge = tasks.register<BuildNativeAudioBridgeTask>("buildNa
     required.set(requireNativeAudio || nativeAudioPackaging)
     sourceDirectory.set(layout.projectDirectory.dir("src/native/cpp"))
     outputDirectory.set(nativeAudioOutputDir)
+    intermediatesDirectory.set(layout.buildDirectory.dir("native-audio-intermediates"))
     onlyIf("skipNativeAudio") { !skip.get() }
 }
 
