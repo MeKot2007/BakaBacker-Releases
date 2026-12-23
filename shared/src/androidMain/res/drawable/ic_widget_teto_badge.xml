@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Силуэт Тето для бейджа виджета 2×2 (по макету w2_2, viewBox 0 0 256 208) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="20dp"
+    android:viewportWidth="256"
+    android:viewportHeight="208">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M93 60C70 46 74 22 108 18C82 26 78 44 97 57Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M128 60A54 54 0 0 0 122 167C100 162 89 144 91 118L111 104L117 117L121 107L133 128L133 103L161 115C163 144 152 162 134 167A54 54 0 0 0 128 60Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16 84L68 68L74 96L24 108Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M27 112L64 101L70 116L56 125L27 116Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M29 124L63 132L56 146L34 140Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38 147L55 153L50 163L40 158Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M42 162C40 172 43 179 48 183C46 176 47 169 51 165Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M240 84L188 68L182 96L232 108Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M229 112L192 101L186 116L200 125L229 116Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M227 124L193 132L200 146L222 140Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M218 147L201 153L206 163L216 158Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M214 162C216 172 213 179 208 183C210 176 209 169 205 165Z" />
+</vector>
