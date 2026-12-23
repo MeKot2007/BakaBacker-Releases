@@ -8,6 +8,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -320,6 +324,9 @@ data class PlayerUiState(
         return resolved.filter { it.title.contains(q, true) || it.artist.contains(q, true) || it.album.contains(q, true) }
     }
 
+    fun previewCover(playlist: UserPlaylist): Uri? =
+        playlist.trackIds.firstNotNullOfOrNull { tracksById[it]?.albumArtUri }
+
     fun trackCountForPlaylist(playlist: UserPlaylist): Int {
         val map = tracksById
         return playlist.trackIds.count { it in map }
@@ -333,18 +340,39 @@ data class PlayerUiState(
         return sortTracks(searched)
     }
 
-    private fun sortTracks(source: List<AudioTrack>): List<AudioTrack> = when (sortOption) {
-        TrackSortOption.RECENT -> if (sortAscending) source.sortedWith(compareBy<AudioTrack> { it.dateAdded }.thenBy { it.title.lowercase() })
-        else source.sortedWith(compareByDescending<AudioTrack> { it.dateAdded }.thenBy { it.title.lowercase() })
-        TrackSortOption.NAME -> if (sortAscending) source.sortedBy { it.title.lowercase() }
-        else source.sortedByDescending { it.title.lowercase() }
-        TrackSortOption.ARTIST -> if (sortAscending) source.sortedWith(compareBy<AudioTrack> { it.artist.lowercase() }.thenBy { it.album.lowercase() }.thenBy { it.title.lowercase() })
-        else source.sortedWith(compareByDescending<AudioTrack> { it.artist.lowercase() }.thenBy { it.album.lowercase() }.thenBy { it.title.lowercase() })
-        TrackSortOption.ALBUM -> if (sortAscending) source.sortedWith(compareBy<AudioTrack> { it.album.lowercase() }.thenBy { it.title.lowercase() })
-        else source.sortedWith(compareByDescending<AudioTrack> { it.album.lowercase() }.thenBy { it.title.lowercase() })
-        TrackSortOption.DURATION -> if (sortAscending) source.sortedWith(compareBy<AudioTrack> { it.durationMs }.thenBy { it.title.lowercase() })
-        else source.sortedWith(compareByDescending<AudioTrack> { it.durationMs }.thenBy { it.title.lowercase() })
+    private fun sortTracks(source: List<AudioTrack>): List<AudioTrack> {
+        if (source.size < 2) return source
+        // Нормализуем каждое поле один раз. Направление меняется только у первого ключа.
+        val keys = source.mapTo(ArrayList(source.size)) { track ->
+            val primary = when (sortOption) {
+                TrackSortOption.ARTIST -> track.artist.lowercase()
+                TrackSortOption.ALBUM -> track.album.lowercase()
+                TrackSortOption.NAME -> track.title.lowercase()
+                else -> ""
+            }
+            TrackKey(
+                track, primary,
+                if (sortOption == TrackSortOption.ARTIST) track.album.lowercase() else "",
+                if (sortOption == TrackSortOption.NAME) "" else track.title.lowercase()
+            )
+        }
+        keys.sortWith { a, b ->
+            val first = when (sortOption) {
+                TrackSortOption.RECENT -> a.track.dateAdded.compareTo(b.track.dateAdded)
+                TrackSortOption.DURATION -> a.track.durationMs.compareTo(b.track.durationMs)
+                else -> a.primary.compareTo(b.primary)
+            }
+            if (first != 0) {
+                if (sortAscending) first else -first
+            } else {
+                val album = a.album.compareTo(b.album)
+                if (album != 0) album else a.title.compareTo(b.title)
+            }
+        }
+        return keys.map { it.track }
     }
+
+    private class TrackKey(val track: AudioTrack, val primary: String, val album: String, val title: String)
 }
 
 class PlayerViewModel : ViewModel() {
@@ -394,10 +422,14 @@ class PlayerViewModel : ViewModel() {
     private var transportConnection: PlaybackConnection? = null
     private var transport: PlayerTransport? = null
     private var pendingPlayback: Triple<List<AudioTrack>, Int, Boolean?>? = null
-    private var currentPlaylist: List<AudioTrack> = emptyList()
+    private var currentPlaylist = ArrayList<AudioTrack>()
     private var lyricsJob: Job? = null
     private var audioInfoJob: Job? = null
     private var audioAnalysisJob: Job? = null
+    private val profileStore = AudioProfileStore(appContext.filesDir)
+    private val analysisLock = Mutex()
+    private val profilesLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private var rescanRequested = false
     private var statsRefreshJob: Job? = null
     private var statsPersistJob: Job? = null
     private var pendingTrackCommitJob: Job? = null
@@ -405,6 +437,8 @@ class PlayerViewModel : ViewModel() {
     private var pendingCommitExpiresAtMs: Long = 0L
     private var lastOptimisticCommittedTrackId: Long? = null
     private var yandexWaveRefillJob: Job? = null
+    private var localWaveRefillJob: Job? = null
+    private var waveStartJob: Job? = null
     private var ignorePollUntilRealtimeMs: Long = 0L
     private var isDispatchingLocalSeek: Boolean = false
     private var pendingSeekTrackId: Long? = null
@@ -413,9 +447,9 @@ class PlayerViewModel : ViewModel() {
     private var pendingSeekStartedAtMs: Long = 0L
     private var pendingSeekUntilRealtimeMs: Long = 0L
 
-    private val audioQualityCache = HashMap<Long, String?>(256)
+    private val audioQualityCache = boundedPlayerCache<Long, String?>(512)
     private val queuePosByMediaIndex = HashMap<Int, Int>(256)
-    private var playlistLookupById: Map<Long, AudioTrack> = emptyMap()
+    private var playlistLookupById = HashMap<Long, AudioTrack>()
     private var libraryLookupById: Map<Long, AudioTrack> = emptyMap()
 
     // Трекинг вкусов, точной статистики и DSP-анализа для «Моей волны»
@@ -760,7 +794,7 @@ class PlayerViewModel : ViewModel() {
                     WaveStatsStorage.loadStats(app),
                     WaveStatsStorage.loadEvents(app),
                     WaveStatsStorage.loadTransitions(app),
-                    WaveStatsStorage.loadAudioProfiles(app)
+                    profileStore.load()
                 )
             }
             waveStats.clear()
@@ -771,6 +805,7 @@ class PlayerViewModel : ViewModel() {
             waveTransitions.putAll(loadedTransitions)
             audioProfiles.clear()
             audioProfiles.putAll(loadedProfiles)
+            profilesLoaded.complete(Unit)
             refreshWaveAndStatsUi()
             if (_uiState.value.tracks.isNotEmpty()) {
                 startBackgroundAudioAnalysis(_uiState.value.tracks)
@@ -857,54 +892,61 @@ class PlayerViewModel : ViewModel() {
                     tasteProfile = computed.fourth,
                     currentTrackWaveLiked = curSt?.liked == true,
                     currentTrackWaveDownvoted = curSt?.isCurrentlyDownvoted(nowMs) == true,
-                    audioAnalyzedCount = computed.first.second
+                    audioAnalyzedCount = if (it.isAnalyzingAudio) it.audioAnalyzedCount else computed.first.second
                 )
             }
         }
     }
 
     private fun startBackgroundAudioAnalysis(tracks: List<AudioTrack>, forceRescan: Boolean = false) {
-        if (tracks.isEmpty()) return
+        rescanRequested = rescanRequested || forceRescan
+        // Оба источника загружаются параллельно при старте. Нельзя затереть профили с диска.
+        if (!profilesLoaded.isCompleted) return
         audioAnalysisJob?.cancel()
-        audioAnalysisJob = viewModelScope.launch(Dispatchers.IO) {
-            val app: Context = appContext
-            if (forceRescan) {
-                audioProfiles.clear()
-                WaveStatsStorage.clearAudioProfiles(app)
-            }
-            val pending = tracks.filter { t ->
-                val existing = audioProfiles[t.id]
-                existing == null || existing.dateAdded != t.dateAdded || existing.energy < 0f
-            }
-            if (pending.isEmpty()) {
-                withContext(Dispatchers.Main) {
-                    _uiState.update { it.copy(isAnalyzingAudio = false) }
-                    refreshWaveAndStatsUi()
+        audioAnalysisJob = viewModelScope.launch {
+            analysisLock.withLock {
+                if (rescanRequested) {
+                    withContext(Dispatchers.IO) { profileStore.clear() }
+                    audioProfiles.clear()
+                    rescanRequested = false
                 }
-                return@launch
-            }
-
-            withContext(Dispatchers.Main) {
-                _uiState.update { it.copy(isAnalyzingAudio = true) }
-            }
-
-            var processedSinceSave = 0
-            for (track in pending) {
-                val analyzed = LocalAudioAnalyzer.analyzeTrack(app, track)
-                audioProfiles[track.id] = analyzed
-                processedSinceSave++
-                if (processedSinceSave >= 8) {
-                    processedSinceSave = 0
-                    WaveStatsStorage.saveAudioProfiles(app, HashMap(audioProfiles))
-                    withContext(Dispatchers.Main) { refreshWaveAndStatsUi() }
+                val now = System.currentTimeMillis()
+                val snapshot = HashMap(audioProfiles)
+                val (pending, analyzedBefore) = withContext(Dispatchers.Default) {
+                    tracks.filter { snapshot[it.id]?.needsAnalysis(it.dateAdded, now) != false } to
+                        tracks.count { snapshot[it.id]?.let { p -> p.dateAdded == it.dateAdded && p.energy >= 0f } == true }
                 }
-                // Лёгкая пауза между треками, чтобы не конкурировать за I/O с воспроизведением
-                delay(35L)
-            }
+                var count = analyzedBefore
+                _uiState.update { it.copy(isAnalyzingAudio = pending.isNotEmpty(), audioAnalyzedCount = count) }
+                if (pending.isEmpty()) return@withLock
 
-            WaveStatsStorage.saveAudioProfiles(app, HashMap(audioProfiles))
-            withContext(Dispatchers.Main) {
-                _uiState.update { it.copy(isAnalyzingAudio = false) }
+                val batch = ArrayList<TrackAudioProfile>(8)
+                try {
+                    for (track in pending) {
+                        ensureActive()
+                        val profile = withContext(Dispatchers.IO) {
+                            LocalAudioAnalyzer.analyzeTrack(appContext, track)
+                        }
+                        // Только Main изменяет карту. После удаления трек может ещё декодироваться.
+                        if (libraryLookupById[track.id]?.dateAdded != track.dateAdded) continue
+                        audioProfiles[track.id] = profile
+                        if (profile.energy >= 0f) count++
+                        batch.add(profile)
+                        if (batch.size % 8 == 0) {
+                            // При нехватке места не накапливаем вторую копию всей медиатеки.
+                            if (withContext(Dispatchers.IO) { profileStore.append(batch) } || batch.size >= 64) batch.clear()
+                            _uiState.update { it.copy(audioAnalyzedCount = count) }
+                        }
+                        delay(if (_uiState.value.isPlaying) 100L else 35L)
+                    }
+                    val complete = HashMap(audioProfiles)
+                    if (withContext(Dispatchers.IO) { profileStore.compact(complete) }) batch.clear()
+                } finally {
+                    if (batch.isNotEmpty()) {
+                        withContext(NonCancellable + Dispatchers.IO) { profileStore.append(batch) }
+                    }
+                    _uiState.update { it.copy(isAnalyzingAudio = false, audioAnalyzedCount = count) }
+                }
                 refreshWaveAndStatsUi()
             }
         }
@@ -1055,28 +1097,51 @@ class PlayerViewModel : ViewModel() {
 
         val updatedSettings = _uiState.value.waveSettings.copy(mode = mode)
         WaveStatsStorage.saveSettings(appContext, updatedSettings)
-        val anchor = _uiState.value.currentTrack
-        val excludeFirst = anchor?.id?.let { setOf(it) } ?: emptySet()
+        startLocalWave(updatedSettings, _uiState.value.currentTrack)
+    }
 
-        val waveQueue = LocalWaveGenerator.buildQueue(
-            tracks = allTracks,
-            playlists = _uiState.value.playlists,
-            stats = waveStats,
-            audioProfiles = audioProfiles,
-            transitions = waveTransitions,
-            settings = updatedSettings,
-            anchorTrack = anchor,
-            excludeFirstIds = excludeFirst,
-            maxSize = 50
-        )
-        if (waveQueue.isEmpty()) return
-
-        _uiState.update { it.copy(waveMode = mode, waveSettings = updatedSettings, isWaveActive = true) }
-        val controller = transport
-        if (controller != null) {
-            startPlayback(controller, waveQueue, 0, forceShuffle = false, keepWaveActive = true)
-        } else {
-            pendingPlayback = Triple(waveQueue, 0, false)
+    private fun startLocalWave(
+        settings: WaveSettings,
+        anchor: AudioTrack?,
+        keepUserSettings: Boolean = false,
+        onMessage: ((String) -> Unit)? = null
+    ) {
+        waveStartJob?.cancel()
+        val state = _uiState.value
+        val stats = HashMap(waveStats)
+        val profiles = HashMap(audioProfiles)
+        val transitions = HashMap(waveTransitions)
+        waveStartJob = viewModelScope.launch {
+            val queue = withContext(Dispatchers.Default) {
+                LocalWaveGenerator.buildQueue(
+                    tracks = state.tracks,
+                    playlists = state.playlists,
+                    stats = stats,
+                    audioProfiles = profiles,
+                    transitions = transitions,
+                    settings = settings,
+                    anchorTrack = anchor,
+                    excludeFirstIds = anchor?.let { setOf(it.id) }.orEmpty(),
+                    maxSize = 50
+                )
+            }
+            if (_uiState.value.tracks !== state.tracks) return@launch
+            if (queue.isEmpty()) {
+                onMessage?.invoke("Недостаточно треков для волны")
+                return@launch
+            }
+            waveStartJob = null
+            _uiState.update {
+                it.copy(waveMode = settings.mode, waveSettings = if (keepUserSettings) it.waveSettings else settings,
+                    isWaveActive = true, isYandexWaveActive = false)
+            }
+            val controller = transport
+            if (controller != null) {
+                startPlayback(controller, queue, 0, forceShuffle = false, keepWaveActive = true)
+            } else {
+                pendingPlayback = Triple(queue, 0, false)
+            }
+            onMessage?.invoke("Волна по треку «${anchor?.title}»")
         }
     }
 
@@ -1138,34 +1203,13 @@ class PlayerViewModel : ViewModel() {
     }
 
     fun startWaveByTrack(track: AudioTrack, onMessage: (String) -> Unit = {}) {
+        waveStartJob?.cancel()
         when (track.source) {
             TrackSource.LOCAL -> {
                 val allTracks = _uiState.value.tracks
                 if (allTracks.isEmpty()) return
                 val updatedSettings = _uiState.value.waveSettings.copy(mode = WaveMode.MIX)
-                val waveQueue = LocalWaveGenerator.buildQueue(
-                    tracks = allTracks,
-                    playlists = _uiState.value.playlists,
-                    stats = waveStats,
-                    audioProfiles = audioProfiles,
-                    transitions = waveTransitions,
-                    settings = updatedSettings,
-                    anchorTrack = track,
-                    excludeFirstIds = setOf(track.id),
-                    maxSize = 50
-                )
-                if (waveQueue.isEmpty()) {
-                    onMessage("Недостаточно треков для волны")
-                    return
-                }
-                _uiState.update { it.copy(waveMode = WaveMode.MIX, isWaveActive = true, isYandexWaveActive = false) }
-                val controller = transport
-                if (controller != null) {
-                    startPlayback(controller, waveQueue, 0, forceShuffle = false, keepWaveActive = true)
-                } else {
-                    pendingPlayback = Triple(waveQueue, 0, false)
-                }
-                onMessage("Волна по треку «${track.title}»")
+                startLocalWave(updatedSettings, track, keepUserSettings = true, onMessage = onMessage)
             }
             TrackSource.YANDEX_MUSIC -> {
                 val remoteId = track.remoteTrackId ?: return
@@ -1357,10 +1401,7 @@ class PlayerViewModel : ViewModel() {
 
             if (filtered.isEmpty()) return@launch
             if (!_uiState.value.isYandexWaveActive) return@launch
-            currentPlaylist = currentPlaylist + filtered
-            playlistLookupById = currentPlaylist.associateBy { it.id }
-            c.addMediaItems(filtered.map { it.toTransportItem() })
-            rebuildPlaybackQueue(c)
+            appendWaveTracks(c, filtered)
         }
     }
 
@@ -1372,23 +1413,41 @@ class PlayerViewModel : ViewModel() {
         val allTracks = _uiState.value.tracks
         if (allTracks.size < 2) return
 
+        if (localWaveRefillJob?.isActive == true) return
         val recentIds = currentPlaylist.takeLast(12).mapTo(HashSet()) { it.id }
-        val nextBatch = LocalWaveGenerator.buildQueue(
-            tracks = allTracks,
-            playlists = _uiState.value.playlists,
-            stats = waveStats,
-            audioProfiles = audioProfiles,
-            transitions = waveTransitions,
-            settings = _uiState.value.waveSettings,
-            anchorTrack = _uiState.value.currentTrack,
-            excludeFirstIds = recentIds,
-            maxSize = 30
-        )
-        if (nextBatch.isEmpty()) return
+        val state = _uiState.value
+        val stats = HashMap(waveStats)
+        val profiles = HashMap(audioProfiles)
+        val transitions = HashMap(waveTransitions)
+        val playlist = currentPlaylist
+        localWaveRefillJob = viewModelScope.launch {
+            val nextBatch = withContext(Dispatchers.Default) {
+                LocalWaveGenerator.buildQueue(
+                    tracks = allTracks,
+                    playlists = state.playlists,
+                    stats = stats,
+                    audioProfiles = profiles,
+                    transitions = transitions,
+                    settings = state.waveSettings,
+                    anchorTrack = state.currentTrack,
+                    excludeFirstIds = recentIds,
+                    maxSize = 30
+                )
+            }
+            if (nextBatch.isEmpty() || !_uiState.value.isWaveActive ||
+                currentPlaylist !== playlist || transport !== controller) return@launch
+            appendWaveTracks(controller, nextBatch)
+        }
+    }
 
-        currentPlaylist = currentPlaylist + nextBatch
-        playlistLookupById = currentPlaylist.associateBy { it.id }
-        controller.addMediaItems(nextBatch.map { it.toTransportItem() })
+    private fun appendWaveTracks(controller: PlayerTransport, batch: List<AudioTrack>) {
+        if (controller.mediaItemCount != currentPlaylist.size) return
+        currentPlaylist.addAll(batch)
+        batch.associateByTo(playlistLookupById) { it.id }
+        controller.addMediaItems(batch.map { it.toTransportItem() })
+        if (controller.mediaItemCount == currentPlaylist.size && !isAwaitingTrackCommit(controller)) {
+            controller.trimWaveHistory { currentPlaylist[it].toTransportItem() }
+        }
         rebuildPlaybackQueue(controller)
     }
 
@@ -1461,8 +1520,8 @@ class PlayerViewModel : ViewModel() {
         listeningEvents.removeAll { it.trackId in deletedIds }
         persistWaveStatsAsync()
 
-        currentPlaylist = currentPlaylist.filterNot { it.id in deletedIds }
-        playlistLookupById = currentPlaylist.associateBy { it.id }
+        currentPlaylist = currentPlaylist.filterNotTo(ArrayList()) { it.id in deletedIds }
+        deletedIds.forEach { playlistLookupById.remove(it) }
         val remainingTracks = _uiState.value.tracks.filterNot { it.id in deletedIds }
         libraryLookupById = remainingTracks.associateBy { it.id }
 
@@ -1505,10 +1564,15 @@ class PlayerViewModel : ViewModel() {
     // Плейлисты
     private fun loadPlaylists() {
         viewModelScope.launch {
+            val before = _uiState.value.playlists
             val loaded = withContext(Dispatchers.IO) { PlaylistStorage.loadPlaylists(appContext) }
-            val currentTracks = _uiState.value.tracks
-            val reconciled = if (currentTracks.isNotEmpty()) reconcilePlaylists(loaded, currentTracks) else loaded
-            _uiState.update { it.copy(playlists = reconciled) }
+            while (before === _uiState.value.playlists) {
+                val currentTracks = _uiState.value.tracks
+                val reconciled = withContext(Dispatchers.Default) { reconcilePlaylists(loaded, currentTracks) }
+                if (_uiState.value.tracks !== currentTracks) continue
+                if (before === _uiState.value.playlists) _uiState.update { it.copy(playlists = reconciled) }
+                break
+            }
         }
     }
 
@@ -1516,7 +1580,8 @@ class PlayerViewModel : ViewModel() {
         if (tracks.isEmpty() || playlists.isEmpty()) return playlists
         val entries = tracks.map { LocalTrackIndexEntry(it.id, it.title, it.artist, it.album, it.fileName, it.durationMs) }
         val byId = entries.associateBy { it.id }
-        return playlists.map { pl -> AccountCloudSyncLogic.reconcilePlaylistWithLibrary(pl, entries, byId) }
+        val index = LibraryMatchIndex(entries)
+        return playlists.map { pl -> AccountCloudSyncLogic.reconcilePlaylistWithLibrary(pl, entries, byId, index) }
     }
 
     private fun applyCloudPlaylistsAndLikes(cloudPlaylists: List<UserPlaylist>, likedSigs: List<CloudTrackSignature>) {
@@ -1532,20 +1597,27 @@ class PlayerViewModel : ViewModel() {
 
     private fun applyCloudLikedSignatures(likedSigs: List<CloudTrackSignature>, tracks: List<AudioTrack>) {
         if (likedSigs.isEmpty() || tracks.isEmpty()) return
-        val entries = tracks.map { LocalTrackIndexEntry(it.id, it.title, it.artist, it.album, it.fileName, it.durationMs) }
-        val byId = entries.associateBy { it.id }
-        var changed = false
-        for (sig in likedSigs) {
-            val matchedId = AccountCloudSyncLogic.matchTrackId(sig, entries, byId) ?: continue
-            val old = waveStats[matchedId] ?: TrackTasteStats()
-            if (!old.liked) {
-                waveStats[matchedId] = old.copy(liked = true, downvotedAt = 0L)
-                changed = true
+        viewModelScope.launch {
+            profilesLoaded.await()
+            val ids = withContext(Dispatchers.Default) {
+                val entries = tracks.map { LocalTrackIndexEntry(it.id, it.title, it.artist, it.album, it.fileName, it.durationMs) }
+                val byId = entries.associateBy { it.id }
+                val index = LibraryMatchIndex(entries)
+                likedSigs.mapNotNull { AccountCloudSyncLogic.matchTrackId(it, entries, byId, index) }
             }
-        }
-        if (changed) {
-            refreshWaveAndStatsUi(immediate = true)
-            persistWaveStatsAsync()
+            var changed = false
+            for (id in ids) {
+                if (id !in libraryLookupById) continue
+                val old = waveStats[id] ?: TrackTasteStats()
+                if (!old.liked) {
+                    waveStats[id] = old.copy(liked = true, downvotedAt = 0L)
+                    changed = true
+                }
+            }
+            if (changed) {
+                refreshWaveAndStatsUi(immediate = true)
+                persistWaveStatsAsync()
+            }
         }
     }
 
@@ -1688,6 +1760,8 @@ class PlayerViewModel : ViewModel() {
 
     private fun resolveQueuePositionFast(c: PlayerTransport): Int {
         val idx = c.currentMediaItemIndex
+        val queue = _uiState.value.playbackQueue
+        if (queue.getOrNull(idx)?.mediaItemIndex == idx) return idx
         val mapped = queuePosByMediaIndex[idx]
         if (mapped != null && mapped in _uiState.value.playbackQueue.indices &&
             _uiState.value.playbackQueue[mapped].mediaItemIndex == idx
@@ -1715,6 +1789,21 @@ class PlayerViewModel : ViewModel() {
             return
         }
 
+        // При обычном порядке индекс ровно совпадает с позицией. При дозагрузке
+        // оставляем уже созданные QueueEntry и не строим хеш-таблицу для каждого трека.
+        if (!c.shuffleModeEnabled && currentPlaylist.size == count) {
+            queuePosByMediaIndex.clear()
+            val old = _uiState.value.playbackQueue
+            val pos = c.currentMediaItemIndex.takeIf { it in 0 until count } ?: -1
+            var shared = 0
+            while (shared < minOf(count, old.size) && old[shared].mediaItemIndex == shared &&
+                old[shared].track === currentPlaylist[shared]) shared++
+            val entries = if (shared == count && old.size == count) old else List(count) { i ->
+                if (i < shared) old[i] else QueueEntry(i, currentPlaylist[i])
+            }
+            _uiState.update { it.copy(playbackQueue = entries, currentQueuePosition = pos) }
+            return
+        }
         // Порядок воспроизведения (с учётом перемешивания) сообщает транспорт
         val orderedIndices = ArrayList<Int>(c.getPlaybackOrder().filter { it in 0 until count })
         if (orderedIndices.size != count) {
@@ -1748,6 +1837,7 @@ class PlayerViewModel : ViewModel() {
     }
 
     fun playQueueItem(mediaItemIndex: Int) {
+        waveStartJob?.cancel()
         val c = transport ?: return
         if (mediaItemIndex !in 0 until c.mediaItemCount) return
         clearPendingTrackCommit()
@@ -1767,6 +1857,7 @@ class PlayerViewModel : ViewModel() {
         preservePlayState: Boolean,
         coalesceDelayMs: Long = 100L
     ) {
+        waveStartJob?.cancel()
         val c = transport ?: return
         if (targetMediaIdx !in 0 until c.mediaItemCount) return
         val queue = _uiState.value.playbackQueue
@@ -1837,7 +1928,8 @@ class PlayerViewModel : ViewModel() {
         val c = transport ?: return
         if (mediaItemIndex !in 0 until c.mediaItemCount) return
         val queue = _uiState.value.playbackQueue
-        val targetQueuePos = queuePosByMediaIndex[mediaItemIndex]
+        val targetQueuePos = if (queue.getOrNull(mediaItemIndex)?.mediaItemIndex == mediaItemIndex) mediaItemIndex
+        else queuePosByMediaIndex[mediaItemIndex]
             ?.takeIf { it in queue.indices && queue[it].mediaItemIndex == mediaItemIndex }
             ?: queue.indexOfFirst { it.mediaItemIndex == mediaItemIndex }
         if (pendingCommitMediaIndex == mediaItemIndex) return
@@ -1858,14 +1950,28 @@ class PlayerViewModel : ViewModel() {
         return currentPlaylist.getOrNull(index)
     }
 
+    private suspend fun prepareLibrary(loaded: List<AudioTrack>): List<UserPlaylist> {
+        val lookup = withContext(Dispatchers.Default) { loaded.associateBy { it.id } }
+        // Плейлисты могут измениться из облака или редактора во время сверки.
+        while (true) {
+            val playlists = _uiState.value.playlists
+            val reconciled = withContext(Dispatchers.Default) { reconcilePlaylists(playlists, loaded) }
+            if (playlists === _uiState.value.playlists) {
+                libraryLookupById = lookup
+                return reconciled
+            }
+        }
+    }
+
     fun loadLocalMusic() {
+        if (_uiState.value.isLoading || _uiState.value.isRefreshing) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val loaded = withContext(Dispatchers.IO) { AppPlatform.current.queryLocalAudioTracks(appContext) }
-            libraryLookupById = loaded.associateBy { it.id }
-            val reconciledPlaylists = reconcilePlaylists(_uiState.value.playlists, loaded)
+            val reconciledPlaylists = prepareLibrary(loaded)
+            val playlistsChanged = reconciledPlaylists != _uiState.value.playlists
             _uiState.update { it.copy(tracks = loaded, playlists = reconciledPlaylists, isLoading = false, isRefreshing = false) }
-            if (reconciledPlaylists != _uiState.value.playlists) {
+            if (playlistsChanged) {
                 viewModelScope.launch(Dispatchers.IO) { PlaylistStorage.savePlaylists(appContext, reconciledPlaylists) }
             }
             val pendingLikes = withContext(Dispatchers.IO) { AccountCloudSyncManager.loadPendingLikedSignatures(appContext) }
@@ -1873,13 +1979,13 @@ class PlayerViewModel : ViewModel() {
                 applyCloudLikedSignatures(pendingLikes, loaded)
             }
             refreshWaveAndStatsUi()
-            startBackgroundAudioAnalysis(loaded)
+            startBackgroundAudioAnalysis(_uiState.value.tracks)
             transport?.let { if (it.mediaItemCount > 0) syncUiWithActiveController(it) }
         }
     }
 
     fun refreshLocalMusic(onCompleted: ((Int) -> Unit)? = null) {
-        if (_uiState.value.isRefreshing) return
+        if (_uiState.value.isLoading || _uiState.value.isRefreshing) return
         viewModelScope.launch {
             val startedAt = SystemClock.elapsedRealtime()
             _uiState.update { it.copy(isRefreshing = true) }
@@ -1888,15 +1994,14 @@ class PlayerViewModel : ViewModel() {
             if (elapsed < 420L) {
                 delay(420L - elapsed)
             }
-            libraryLookupById = loaded.associateBy { it.id }
-            val reconciledPlaylists = reconcilePlaylists(_uiState.value.playlists, loaded)
+            val reconciledPlaylists = prepareLibrary(loaded)
             _uiState.update { it.copy(tracks = loaded, playlists = reconciledPlaylists, isRefreshing = false) }
             val pendingLikes = withContext(Dispatchers.IO) { AccountCloudSyncManager.loadPendingLikedSignatures(appContext) }
             if (pendingLikes.isNotEmpty()) {
                 applyCloudLikedSignatures(pendingLikes, loaded)
             }
             refreshWaveAndStatsUi()
-            startBackgroundAudioAnalysis(loaded)
+            startBackgroundAudioAnalysis(_uiState.value.tracks)
             transport?.let { if (it.mediaItemCount > 0) syncUiWithActiveController(it) }
             onCompleted?.invoke(loaded.size)
         }
@@ -2000,8 +2105,11 @@ class PlayerViewModel : ViewModel() {
         val safeIdx = startIndex.coerceIn(0, playlist.lastIndex)
         val track = playlist[safeIdx]
         clearPendingTrackCommit()
-        currentPlaylist = playlist
-        playlistLookupById = playlist.associateBy { it.id }
+        yandexWaveRefillJob?.cancel()
+        localWaveRefillJob?.cancel()
+        waveStartJob?.cancel()
+        currentPlaylist = ArrayList(playlist)
+        playlistLookupById = playlist.associateByTo(HashMap()) { it.id }
         if (forceShuffle != null) {
             c.shuffleModeEnabled = forceShuffle
             playbackPrefs.edit().putBoolean("shuffle_enabled", forceShuffle).apply()
@@ -2116,6 +2224,7 @@ class PlayerViewModel : ViewModel() {
     }
 
     fun togglePlayPause() {
+        waveStartJob?.cancel()
         val c = transport ?: return
         if (c.mediaItemCount == 0) { _uiState.value.filteredTracks.firstOrNull()?.let { playTrack(it) }; return }
         if (c.isPlaying) c.pause() else c.play()
@@ -2135,13 +2244,18 @@ class PlayerViewModel : ViewModel() {
                     coalesceDelayMs = 100L
                 )
                 return
-            } else if (_uiState.value.isYandexWaveActive) {
-                // В «Моей волне» ЯМ не зацикливаемся на 0-й трек — догружаем следующую пачку и переходим на неё
-                maybeRefillYandexWave(c, currentIndexOverride = curPos)
-                val job = yandexWaveRefillJob
+            } else if (_uiState.value.isYandexWaveActive || _uiState.value.isWaveActive) {
+                val job = if (_uiState.value.isYandexWaveActive) {
+                    maybeRefillYandexWave(c, currentIndexOverride = curPos)
+                    yandexWaveRefillJob
+                } else {
+                    maybeRefillEndlessWave(c)
+                    localWaveRefillJob
+                }
                 if (job != null && job.isActive) {
                     viewModelScope.launch {
                         job.join()
+                        if (job.isCancelled || _uiState.value.currentQueuePosition != curPos) return@launch
                         val updatedQueue = _uiState.value.playbackQueue
                         if (curPos + 1 < updatedQueue.size) {
                             commitOptimisticQueueSwitch(
@@ -2344,6 +2458,7 @@ class PlayerViewModel : ViewModel() {
         audioAnalysisJob?.cancel()
         super.onCleared()
         transport?.removeListener(playerListener)
+        transport?.restoreWaveHistory()
         runCatching { transportConnection?.close() }
         transport = null; transportConnection = null
     }

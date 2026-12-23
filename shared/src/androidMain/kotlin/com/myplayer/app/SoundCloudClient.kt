@@ -106,7 +106,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.KeyStore
-import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -297,8 +296,8 @@ actual object SoundCloudApi {
         val expiresAtRealtimeMs: Long
     )
 
-    private val streamInfoCache = ConcurrentHashMap<String, CachedStreamInfo>()
-    private val qualityLabelCache = ConcurrentHashMap<String, String>()
+    private val streamInfoCache = boundedPlayerCache<String, CachedStreamInfo>(96)
+    private val qualityLabelCache = boundedPlayerCache<String, String>(256)
 
     @Volatile
     private var activeOAuthToken: String? = null

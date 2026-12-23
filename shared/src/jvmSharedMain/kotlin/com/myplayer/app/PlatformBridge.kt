@@ -74,7 +74,7 @@ class PcmChunk(
     val length: Int
 )
 
-/** Приёмник PCM: false — прекратить декодирование (анализу хватило данных). */
+/** Обработать данные синхронно. Массив bytes переиспользуется после возврата. false останавливает декодер. */
 fun interface PcmSink {
     fun onChunk(chunk: PcmChunk): Boolean
 }

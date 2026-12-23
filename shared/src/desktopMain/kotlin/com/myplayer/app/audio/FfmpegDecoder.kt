@@ -127,12 +127,16 @@ internal class FfmpegDecoder private constructor(
             val avioContext = avformat.avio_alloc_context(ioBuffer, IO_BUFFER_SIZE, 0, null, readCallback, null, seekCallback)
             val formatContext = avformat.avformat_alloc_context()
             var codecContext: AVCodecContext? = null
+            var openInputAttempted = false
+            var openInputSucceeded = false
             try {
                 if (avioContext == null || avioContext.isNull) throw IOException("Не удалось создать AVIOContext")
                 formatContext.pb(avioContext)
                 formatContext.flags(formatContext.flags() or AVFMT_FLAG_CUSTOM_IO)
+                openInputAttempted = true
                 val openResult = avformat.avformat_open_input(formatContext, null as String?, null, null as AVDictionary?)
                 if (openResult < 0) throw IOException("Не удалось открыть источник: ${Ffmpeg.errorText(openResult)}")
+                openInputSucceeded = true
                 val streamInfoResult = avformat.avformat_find_stream_info(formatContext, null as AVDictionary?)
                 if (streamInfoResult < 0) throw IOException("Не удалось прочитать сведения о потоке: ${Ffmpeg.errorText(streamInfoResult)}")
                 val streamIndex = avformat.av_find_best_stream(
@@ -191,7 +195,15 @@ internal class FfmpegDecoder private constructor(
                 return decoder
             } catch (e: Throwable) {
                 codecContext?.let { avcodec.avcodec_free_context(it) }
-                releaseCustomIo(formatContext, avioContext, ioBuffer, readCallback, seekCallback)
+                releaseCustomIo(
+                    formatContext = formatContext,
+                    avioContext = avioContext,
+                    ioBuffer = ioBuffer,
+                    readCallback = readCallback,
+                    seekCallback = seekCallback,
+                    closeInput = openInputSucceeded,
+                    freeFormatContext = !openInputAttempted
+                )
                 input.close()
                 throw e
             }
@@ -203,17 +215,28 @@ internal class FfmpegDecoder private constructor(
             avioContext: AVIOContext?,
             ioBuffer: BytePointer,
             readCallback: Read_packet_Pointer_BytePointer_int,
-            seekCallback: Seek_Pointer_long_int
+            seekCallback: Seek_Pointer_long_int,
+            closeInput: Boolean = true,
+            freeFormatContext: Boolean = false
         ) {
-            // контекст формата освобождает всё, кроме собственного AVIO: он остаётся за приложением
-            avformat.avformat_close_input(formatContext)
-            if (avioContext != null && !avioContext.isNull) {
-                // FFmpeg мог заменить буфер на больший: освобождается тот, что записан в контексте
-                val internalBuffer = avioContext.buffer()
-                if (!internalBuffer.isNull && internalBuffer.address() != ioBuffer.address()) avutil.av_free(internalBuffer)
-                avformat.avio_context_free(avioContext)
+            // При ошибке avformat_open_input сам освобождает AVFormatContext; повторный вызов
+            // avformat_close_input приводит к double-free (0xC0000374 на Windows).
+            if (closeInput && !formatContext.isNull) {
+                avformat.avformat_close_input(formatContext)
+            } else if (freeFormatContext && !formatContext.isNull) {
+                avformat.avformat_free_context(formatContext)
             }
-            if (!ioBuffer.isNull) avutil.av_free(ioBuffer)
+            if (avioContext != null && !avioContext.isNull) {
+                // После avio_alloc_context буфером владеет AVIOContext (FFmpeg мог заменить его через
+                // av_free + новый аллок). Освобождаем только актуальный avioContext.buffer(), не трогая старый ioBuffer.
+                val internalBuffer = avioContext.buffer()
+                if (internalBuffer != null && !internalBuffer.isNull) {
+                    avutil.av_free(internalBuffer)
+                }
+                avformat.avio_context_free(avioContext)
+            } else if (!ioBuffer.isNull) {
+                avutil.av_free(ioBuffer)
+            }
             readCallback.deallocate()
             seekCallback.deallocate()
         }

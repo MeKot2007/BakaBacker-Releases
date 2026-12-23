@@ -34,7 +34,7 @@ compose.desktop {
             // Форматы под каждую ОС: .msi/.exe (Windows), .deb/.AppImage (Linux), .dmg (macOS)
             targetFormats(TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb, TargetFormat.AppImage, TargetFormat.Dmg)
             packageName = "BakaBacker"
-            packageVersion = "2.8.0"
+            packageVersion = "2.9.0"
             description = "Baka Backer — быстрый локальный музыкальный плеер с 64-bit DSP и Baka Arcade"
             vendor = "Me_Kot, Fergerdeter"
             copyright = "© Me_Kot, Fergerdeter. Тема @BakaBacker0401"
@@ -48,8 +48,8 @@ compose.desktop {
             windows {
                 menuGroup = "Baka Backer"
                 upgradeUuid = "6f1c2a5e-3d74-4b8e-9a61-5c2d7e8f1b03"
-                msiPackageVersion = "2.8.0"
-                exePackageVersion = "2.8.0"
+                msiPackageVersion = "2.9.0"
+                exePackageVersion = "2.9.0"
             }
         }
     }

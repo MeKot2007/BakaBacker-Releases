@@ -217,8 +217,12 @@ data class TrackAudioProfile(
     val genre: String? = null,
     val year: Int = 0,
     val energy: Float = -1f, // 0..1 после DSP-анализа, -1 если ещё не анализировался
-    val bpm: Int = 0
-)
+    val bpm: Int = 0,
+    val retryAfterMs: Long = 0L
+) {
+    fun needsAnalysis(added: Long, nowMs: Long): Boolean =
+        dateAdded != added || (energy < 0f && nowMs >= retryAfterMs)
+}
 
 data class ListeningEvent(
     val trackId: Long,
@@ -321,7 +325,6 @@ object WaveStatsStorage {
 
     private const val STATS_FILE = "wave_taste_stats.json"
     private const val EVENTS_FILE = "wave_listening_events.json"
-    private const val PROFILES_FILE = "wave_audio_profiles.json"
     private const val TRANSITIONS_FILE = "wave_transitions.json"
     private const val MAX_STORED_EVENTS = 8000
     private const val MAX_STORED_TRANSITIONS = 1200
@@ -498,63 +501,34 @@ object WaveStatsStorage {
         }
     }
 
-    fun loadAudioProfiles(context: Context): MutableMap<Long, TrackAudioProfile> {
-        val file = File(context.applicationContext.filesDir, PROFILES_FILE)
-        val out = HashMap<Long, TrackAudioProfile>(256)
-        if (!file.exists()) return out
-        runCatching {
-            val root = JSONObject(file.readText(Charsets.UTF_8))
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val id = k.toLongOrNull() ?: continue
-                val o = root.optJSONObject(k) ?: continue
-                out[id] = TrackAudioProfile(
-                    trackId = id,
-                    dateAdded = o.optLong("da", 0L),
-                    genre = o.optString("g", "").takeIf { it.isNotBlank() },
-                    year = o.optInt("y", 0),
-                    energy = o.optDouble("e", -1.0).toFloat(),
-                    bpm = o.optInt("b", 0)
-                )
-            }
-        }
-        return out
-    }
-
-    fun saveAudioProfiles(context: Context, profiles: Map<Long, TrackAudioProfile>) {
-        runCatching {
-            val root = JSONObject()
-            for ((id, p) in profiles) {
-                root.put(
-                    id.toString(),
-                    JSONObject().apply {
-                        put("da", p.dateAdded)
-                        if (!p.genre.isNullOrBlank()) put("g", p.genre)
-                        put("y", p.year)
-                        put("e", p.energy.toDouble())
-                        put("b", p.bpm)
-                    }
-                )
-            }
-            File(context.applicationContext.filesDir, PROFILES_FILE)
-                .writeText(root.toString(), Charsets.UTF_8)
-        }
-    }
-
     fun clearAllBehaviorStats(context: Context) {
         val dir = context.applicationContext.filesDir
         runCatching { File(dir, STATS_FILE).delete() }
         runCatching { File(dir, EVENTS_FILE).delete() }
         runCatching { File(dir, TRANSITIONS_FILE).delete() }
     }
-
-    fun clearAudioProfiles(context: Context) {
-        runCatching { File(context.applicationContext.filesDir, PROFILES_FILE).delete() }
-    }
 }
 
 // ==================== Уровень 2 + 3: Локальный анализатор тегов и DSP (Energy + BPM) ====================
+
+/** Время открытия MediaCodec не входит в бюджет анализа уже полученного звука. */
+class AudioAnalysisBudget {
+    private var firstPcmMs = -1L
+
+    fun onPcm(nowMs: Long) {
+        if (firstPcmMs < 0L) firstPcmMs = nowMs
+    }
+
+    fun shouldContinue(windows: Int, nowMs: Long): Boolean {
+        val limit = if (windows < MIN_WINDOWS) 1300L else 650L
+        return windows < MAX_WINDOWS && nowMs - firstPcmMs <= limit
+    }
+
+    companion object {
+        const val MIN_WINDOWS = 16
+        const val MAX_WINDOWS = 240
+    }
+}
 
 object LocalAudioAnalyzer {
 
@@ -617,7 +591,8 @@ object LocalAudioAnalyzer {
             genre = genre,
             year = year,
             energy = energy,
-            bpm = bpm
+            bpm = bpm,
+            retryAfterMs = if (energy < 0f) System.currentTimeMillis() + 6 * 60 * 60_000L else 0L
         )
     }
 
@@ -628,15 +603,16 @@ object LocalAudioAnalyzer {
         var channels = 2
         // Окна по ~23 мс для огибающей энергии и автокорреляции BPM (~5.5 сек анализа)
         var hopSamplesTarget = 0
-        val maxWindows = 240
+        val maxWindows = AudioAnalysisBudget.MAX_WINDOWS
         val windowRms = FloatArray(maxWindows)
         var windowCount = 0
         var accSq = 0.0
         var accFrames = 0
-        val startedAtMs = android.os.SystemClock.elapsedRealtime()
+        val budget = AudioAnalysisBudget()
 
         val decoded = runCatching {
             AppPlatform.current.decodeAudioToPcm(context, track.uri, seekFraction, track.durationMs, PcmSink { chunk ->
+                budget.onPcm(android.os.SystemClock.elapsedRealtime())
                 sampleRate = chunk.sampleRate.coerceIn(8000, 192000)
                 channels = chunk.channels.coerceIn(1, 8)
                 if (hopSamplesTarget == 0) hopSamplesTarget = (sampleRate * 0.023f).toInt().coerceAtLeast(256)
@@ -664,12 +640,11 @@ object LocalAudioAnalyzer {
                     }
                     i++
                 }
-                // Анализ ограничен 240 окнами и бюджетом 650 мс
-                windowCount < maxWindows && android.os.SystemClock.elapsedRealtime() - startedAtMs <= 650L
+                budget.shouldContinue(windowCount, android.os.SystemClock.elapsedRealtime())
             })
         }.getOrDefault(false)
 
-        if (!decoded || windowCount < 16) return -1f to 0
+        if (!decoded || windowCount < AudioAnalysisBudget.MIN_WINDOWS) return -1f to 0
 
         // 1) Вычисление энергии (RMS в dBFS + динамика)
         var rmsSum = 0.0

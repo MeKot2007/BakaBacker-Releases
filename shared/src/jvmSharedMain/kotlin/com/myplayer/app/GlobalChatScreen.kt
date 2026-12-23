@@ -148,7 +148,10 @@ private data class DecodedTrackArt(
 )
 
 private object ChatArtCache {
-    private val decodedCache = LruCache<Int, DecodedTrackArt>(64)
+    private val decodedCache = object : LruCache<Int, DecodedTrackArt>(3 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: DecodedTrackArt): Int =
+            (value.imageBitmap.width * value.imageBitmap.height * 4).coerceAtLeast(1)
+    }
     private val encodedByUri = LruCache<String, String>(24)
 
     fun decodeArt(msgId: Int, base64: String): DecodedTrackArt? {

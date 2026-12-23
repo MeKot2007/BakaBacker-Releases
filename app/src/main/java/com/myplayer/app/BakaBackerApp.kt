@@ -2,6 +2,7 @@ package com.myplayer.app
 
 import android.app.Activity
 import android.app.Application
+import android.app.ActivityManager
 import android.os.Bundle
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -10,6 +11,10 @@ import coil.memory.MemoryCache
 
 class BakaBackerApp : Application(), ImageLoaderFactory {
     private var startedActivitiesCount = 0
+    internal val coverCachePolicy by lazy {
+        val manager = getSystemService(ActivityManager::class.java)
+        CoverCachePolicy(manager?.isLowRamDevice == true, manager?.memoryClass ?: 128)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -44,7 +49,7 @@ class BakaBackerApp : Application(), ImageLoaderFactory {
         return ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.28)
+                    .maxSizePercent(coverCachePolicy.memoryFraction)
                     .build()
             }
             .diskCache {

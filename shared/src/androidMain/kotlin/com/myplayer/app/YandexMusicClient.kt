@@ -110,7 +110,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
-import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -256,8 +255,8 @@ actual object YandexMusicApi {
         val expiresAtRealtimeMs: Long
     )
 
-    private val directUrlCache = ConcurrentHashMap<String, CachedDirectUrl>()
-    private val qualityLabelCache = ConcurrentHashMap<String, String>()
+    private val directUrlCache = boundedPlayerCache<String, CachedDirectUrl>(96)
+    private val qualityLabelCache = boundedPlayerCache<String, String>(256)
 
     @Volatile
     private var activeToken: String? = null

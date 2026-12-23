@@ -163,6 +163,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
@@ -238,7 +239,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.structuralEqualityPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -312,6 +315,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -420,11 +426,16 @@ class MainActivity : ComponentActivity() {
         handleIncomingOAuthIntent(intent)
         setContent {
             val playerViewModel: PlayerViewModel = viewModel()
-            val uiState by playerViewModel.uiState.collectAsState()
+            val uiState by playerViewModel.uiState.collectAsStateWithLifecycle()
+            val appearance by remember(playerViewModel) {
+                derivedStateOf(structuralEqualityPolicy()) {
+                    Triple(uiState.appTheme, uiState.amoledBlack, uiState.vividTheme)
+                }
+            }
             MinimalPlayerTheme(
-                appTheme = uiState.appTheme,
-                amoledBlack = uiState.amoledBlack,
-                vividTheme = uiState.vividTheme
+                appTheme = appearance.first,
+                amoledBlack = appearance.second,
+                vividTheme = appearance.third
             ) {
                 // Брейкпоинты считаются от фактического размера корневого контейнера
                 ProvideAdaptiveLayout {
@@ -607,10 +618,14 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         }
     }
 
-    LaunchedEffect(hasPermission, onboardingCompleted) {
+    LaunchedEffect(hasPermission) {
         if (hasPermission) {
             showSettingsHint = false
             viewModel.loadLocalMusic()
+        }
+    }
+    LaunchedEffect(hasPermission, onboardingCompleted) {
+        if (hasPermission) {
             if (onboardingCompleted &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !askedNotificationPermission
@@ -623,22 +638,42 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         }
     }
 
-    val yandexAccountState by YandexMusicManager.state.collectAsState()
-    val spotifyAccountState by SpotifyManager.state.collectAsState()
-    val soundCloudAccountState by SoundCloudManager.state.collectAsState()
-    val youTubeAccountState by YouTubeMusicManager.state.collectAsState()
+    val yandexAccountState by YandexMusicManager.state.collectAsStateWithLifecycle()
+    val spotifyAccountState by SpotifyManager.state.collectAsStateWithLifecycle()
+    val soundCloudAccountState by SoundCloudManager.state.collectAsStateWithLifecycle()
+    val youTubeAccountState by YouTubeMusicManager.state.collectAsStateWithLifecycle()
+    val yandexNav by remember {
+        derivedStateOf(structuralEqualityPolicy()) {
+            yandexAccountState.isLoggedIn to (yandexAccountState.openedPlaylist != null)
+        }
+    }
+    val spotifyNav by remember {
+        derivedStateOf(structuralEqualityPolicy()) {
+            spotifyAccountState.isLoggedIn to (spotifyAccountState.openedPlaylist != null)
+        }
+    }
+    val soundCloudNav by remember {
+        derivedStateOf(structuralEqualityPolicy()) {
+            soundCloudAccountState.isLoggedIn to (soundCloudAccountState.openedPlaylist != null)
+        }
+    }
+    val youTubeNav by remember {
+        derivedStateOf(structuralEqualityPolicy()) {
+            youTubeAccountState.isLoggedIn to (youTubeAccountState.openedPlaylist != null)
+        }
+    }
     val visibleLibraryTabs = remember(
-        yandexAccountState.isLoggedIn,
-        spotifyAccountState.isLoggedIn,
-        soundCloudAccountState.isLoggedIn,
-        youTubeAccountState.isLoggedIn
+        yandexNav.first,
+        spotifyNav.first,
+        soundCloudNav.first,
+        youTubeNav.first
     ) {
         LibraryTab.entries.filter { tab ->
             when (tab) {
-                LibraryTab.YANDEX_MUSIC -> yandexAccountState.isLoggedIn
-                LibraryTab.SPOTIFY -> spotifyAccountState.isLoggedIn
-                LibraryTab.SOUNDCLOUD -> soundCloudAccountState.isLoggedIn
-                LibraryTab.YOUTUBE_MUSIC -> youTubeAccountState.isLoggedIn
+                LibraryTab.YANDEX_MUSIC -> yandexNav.first
+                LibraryTab.SPOTIFY -> spotifyNav.first
+                LibraryTab.SOUNDCLOUD -> soundCloudNav.first
+                LibraryTab.YOUTUBE_MUSIC -> youTubeNav.first
                 else -> true
             }
         }
@@ -648,57 +683,57 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         pageCount = { visibleLibraryTabs.size }
     )
     val selectedTab = visibleLibraryTabs.getOrElse(libraryPagerState.currentPage) { LibraryTab.TRACKS }
-    var prevYandexLoggedIn by remember { mutableStateOf(yandexAccountState.isLoggedIn) }
-    var prevSpotifyLoggedIn by remember { mutableStateOf(spotifyAccountState.isLoggedIn) }
-    var prevSoundCloudLoggedIn by remember { mutableStateOf(soundCloudAccountState.isLoggedIn) }
-    var prevYouTubeLoggedIn by remember { mutableStateOf(youTubeAccountState.isLoggedIn) }
-    LaunchedEffect(yandexAccountState.isLoggedIn) {
-        if (prevYandexLoggedIn != yandexAccountState.isLoggedIn) {
+    var prevYandexLoggedIn by remember { mutableStateOf(yandexNav.first) }
+    var prevSpotifyLoggedIn by remember { mutableStateOf(spotifyNav.first) }
+    var prevSoundCloudLoggedIn by remember { mutableStateOf(soundCloudNav.first) }
+    var prevYouTubeLoggedIn by remember { mutableStateOf(youTubeNav.first) }
+    LaunchedEffect(yandexNav.first) {
+        if (prevYandexLoggedIn != yandexNav.first) {
             val wasLoggedIn = prevYandexLoggedIn
-            prevYandexLoggedIn = yandexAccountState.isLoggedIn
-            if (yandexAccountState.isLoggedIn && !wasLoggedIn) {
+            prevYandexLoggedIn = yandexNav.first
+            if (yandexNav.first && !wasLoggedIn) {
                 val ymIdx = visibleLibraryTabs.indexOf(LibraryTab.YANDEX_MUSIC)
                 if (ymIdx >= 0) libraryPagerState.scrollToPage(ymIdx)
-            } else if (!yandexAccountState.isLoggedIn && wasLoggedIn) {
+            } else if (!yandexNav.first && wasLoggedIn) {
                 val tracksIdx = visibleLibraryTabs.indexOf(LibraryTab.TRACKS).coerceAtLeast(0)
                 libraryPagerState.scrollToPage(tracksIdx)
             }
         }
     }
-    LaunchedEffect(spotifyAccountState.isLoggedIn) {
-        if (prevSpotifyLoggedIn != spotifyAccountState.isLoggedIn) {
+    LaunchedEffect(spotifyNav.first) {
+        if (prevSpotifyLoggedIn != spotifyNav.first) {
             val wasLoggedIn = prevSpotifyLoggedIn
-            prevSpotifyLoggedIn = spotifyAccountState.isLoggedIn
-            if (spotifyAccountState.isLoggedIn && !wasLoggedIn) {
+            prevSpotifyLoggedIn = spotifyNav.first
+            if (spotifyNav.first && !wasLoggedIn) {
                 val spIdx = visibleLibraryTabs.indexOf(LibraryTab.SPOTIFY)
                 if (spIdx >= 0) libraryPagerState.scrollToPage(spIdx)
-            } else if (!spotifyAccountState.isLoggedIn && wasLoggedIn) {
+            } else if (!spotifyNav.first && wasLoggedIn) {
                 val tracksIdx = visibleLibraryTabs.indexOf(LibraryTab.TRACKS).coerceAtLeast(0)
                 libraryPagerState.scrollToPage(tracksIdx)
             }
         }
     }
-    LaunchedEffect(soundCloudAccountState.isLoggedIn) {
-        if (prevSoundCloudLoggedIn != soundCloudAccountState.isLoggedIn) {
+    LaunchedEffect(soundCloudNav.first) {
+        if (prevSoundCloudLoggedIn != soundCloudNav.first) {
             val wasLoggedIn = prevSoundCloudLoggedIn
-            prevSoundCloudLoggedIn = soundCloudAccountState.isLoggedIn
-            if (soundCloudAccountState.isLoggedIn && !wasLoggedIn) {
+            prevSoundCloudLoggedIn = soundCloudNav.first
+            if (soundCloudNav.first && !wasLoggedIn) {
                 val scIdx = visibleLibraryTabs.indexOf(LibraryTab.SOUNDCLOUD)
                 if (scIdx >= 0) libraryPagerState.scrollToPage(scIdx)
-            } else if (!soundCloudAccountState.isLoggedIn && wasLoggedIn) {
+            } else if (!soundCloudNav.first && wasLoggedIn) {
                 val tracksIdx = visibleLibraryTabs.indexOf(LibraryTab.TRACKS).coerceAtLeast(0)
                 libraryPagerState.scrollToPage(tracksIdx)
             }
         }
     }
-    LaunchedEffect(youTubeAccountState.isLoggedIn) {
-        if (prevYouTubeLoggedIn != youTubeAccountState.isLoggedIn) {
+    LaunchedEffect(youTubeNav.first) {
+        if (prevYouTubeLoggedIn != youTubeNav.first) {
             val wasLoggedIn = prevYouTubeLoggedIn
-            prevYouTubeLoggedIn = youTubeAccountState.isLoggedIn
-            if (youTubeAccountState.isLoggedIn && !wasLoggedIn) {
+            prevYouTubeLoggedIn = youTubeNav.first
+            if (youTubeNav.first && !wasLoggedIn) {
                 val ytIdx = visibleLibraryTabs.indexOf(LibraryTab.YOUTUBE_MUSIC)
                 if (ytIdx >= 0) libraryPagerState.scrollToPage(ytIdx)
-            } else if (!youTubeAccountState.isLoggedIn && wasLoggedIn) {
+            } else if (!youTubeNav.first && wasLoggedIn) {
                 val tracksIdx = visibleLibraryTabs.indexOf(LibraryTab.TRACKS).coerceAtLeast(0)
                 libraryPagerState.scrollToPage(tracksIdx)
             }
@@ -750,6 +785,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     var isDurakOpen by remember { mutableStateOf(false) }
     var isZombieOpen by remember { mutableStateOf(false) }
     var isNamelessDeityOpen by remember { mutableStateOf(false) }
+    var isVisualNovelOpen by remember { mutableStateOf(false) }
     var isGachaOpen by remember { mutableStateOf(false) }
     var isGlobalChatOpen by remember { mutableStateOf(false) }
     var isTetoFabExpanded by remember { mutableStateOf(false) }
@@ -759,14 +795,22 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     var isLyricsEditorOpen by remember { mutableStateOf(false) }
     // Запрос от планшетного мини-плеера: развернуть плеер сразу с открытой очередью
     var queueOpenRequest by remember { mutableStateOf(false) }
-    val isAnyGameOpen = isTetrisOpen || isSekaiOpen || isMinesweeperOpen || isCheckersOpen || isChessOpen || isBattleshipOpen || isDinoOpen || isSnakeOpen || isDurakOpen || isZombieOpen || isNamelessDeityOpen || isGachaOpen || isGlobalChatOpen || activeCommunityGameId != null
+    val isAnyGameOpen = isTetrisOpen || isSekaiOpen || isMinesweeperOpen || isCheckersOpen || isChessOpen || isBattleshipOpen || isDinoOpen || isSnakeOpen || isDurakOpen || isZombieOpen || isNamelessDeityOpen || isVisualNovelOpen || isGachaOpen || isGlobalChatOpen || activeCommunityGameId != null
     LaunchedEffect(uiState.currentTrack == null) {
         if (uiState.currentTrack == null && localPlayerSheet.isVisible) {
             localPlayerSheet.snapCollapsed()
         }
     }
-    val gachaState by GachaManager.state.collectAsState()
-    val messengerState by MessengerViewModel.state.collectAsState()
+    val gachaState by GachaManager.state.collectAsStateWithLifecycle()
+    val messengerBadge by remember {
+        MessengerViewModel.state.map { it.totalUnreadCount }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = remember { MessengerViewModel.state.value.totalUnreadCount })
+    val messengerAvatar by remember {
+        MessengerViewModel.state.map { it.myProfile?.avatarUrl to it.myProfile?.avatarColor }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = remember {
+        MessengerViewModel.state.value.myProfile.let { it?.avatarUrl to it?.avatarColor }
+    })
+    val ownedItemIds by remember { derivedStateOf(structuralEqualityPolicy()) { gachaState.ownedItemIds } }
     var isGlitchThemeUnlocked by remember { mutableStateOf(NamelessDeityStatsStore.load(context).victories > 0) }
     var isGachaInitialized by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -787,13 +831,13 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             }
         }
     }
-    val pendingNotificationChatId by MessengerNotificationManager.pendingOpenChatId.collectAsState()
+    val pendingNotificationChatId by MessengerNotificationManager.pendingOpenChatId.collectAsStateWithLifecycle()
     fun openMessengerChatFromBannerOrNotification(targetChatId: Int) {
         localPlayerSheet.snapCollapsed()
         isTetrisOpen = false; isSekaiOpen = false; isMinesweeperOpen = false
         isCheckersOpen = false; isChessOpen = false; isBattleshipOpen = false
         isDinoOpen = false; isSnakeOpen = false; isDurakOpen = false
-        isZombieOpen = false; isNamelessDeityOpen = false; isGachaOpen = false
+        isZombieOpen = false; isNamelessDeityOpen = false; isVisualNovelOpen = false; isGachaOpen = false
         activeCommunityGameId = null
         isGlobalChatOpen = true
         MessengerViewModel.ensureStarted(context)
@@ -812,8 +856,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             AccountCloudSyncManager.onBossStatsUpdated = null
         }
     }
-    LaunchedEffect(isGachaInitialized, uiState.appTheme, gachaState.ownedItemIds, isGlitchThemeUnlocked) {
-        if (isGachaInitialized && !uiState.appTheme.isUnlocked(gachaState.ownedItemIds, isGlitchThemeUnlocked)) {
+    LaunchedEffect(isGachaInitialized, uiState.appTheme, ownedItemIds, isGlitchThemeUnlocked) {
+        if (isGachaInitialized && !uiState.appTheme.isUnlocked(ownedItemIds, isGlitchThemeUnlocked)) {
             viewModel.selectTheme(AppTheme.DARK)
         }
     }
@@ -825,8 +869,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         SoundCloudManager.ensureInitialized(context)
         YouTubeMusicManager.ensureInitialized(context)
     }
-    LaunchedEffect(spotifyAccountState.isLoggedIn) {
-        if (spotifyAccountState.isLoggedIn) {
+    LaunchedEffect(spotifyNav.first) {
+        if (spotifyNav.first) {
             isSpotifyAuthDialogOpen = false
         }
     }
@@ -855,20 +899,50 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     var locateRequestNonce by remember { mutableIntStateOf(0) }
     var highlightedTrackId by remember { mutableStateOf<Long?>(null) }
 
-    val filteredTracks = remember(uiState.tracks, uiState.searchQuery, uiState.sortOption, uiState.sortAscending) { uiState.filteredTracks }
+    // Сортировка не зависит от поисковой строки. Отмена эффекта исключает публикацию старого результата.
+    var sortedTracks by remember(uiState.tracks, uiState.sortOption, uiState.sortAscending) {
+        mutableStateOf<List<AudioTrack>?>(null)
+    }
+    LaunchedEffect(uiState.tracks, uiState.sortOption, uiState.sortAscending) {
+        sortedTracks = withContext(Dispatchers.Default) { uiState.copy(searchQuery = "").filteredTracks }
+    }
+    val query = uiState.searchQuery.trim()
+    val searchResult = remember(sortedTracks, query) {
+        mutableStateOf(if (query.isEmpty()) sortedTracks else null)
+    }
+    LaunchedEffect(searchResult) {
+        val sorted = sortedTracks ?: return@LaunchedEffect
+        if (query.isNotEmpty()) {
+            searchResult.value = withContext(Dispatchers.Default) {
+                sorted.filter { track ->
+                    track.title.contains(query, true) || track.artist.contains(query, true) ||
+                        track.album.contains(query, true)
+                }
+            }
+        }
+    }
+    val filteredTracks = searchResult.value.orEmpty()
     // Колонки сетки треков: 2 на телефоне, адаптивное число на планшете (по ширине области контента)
     val trackGridColumns = if (adaptive.isTabletLayout) {
         adaptive.adaptiveGridColumns(preferredPhoneColumns = 2, minItemWidthDp = 180f, availableWidth = adaptive.contentWidth)
     } else 2
-    val filteredTrackRows = remember(filteredTracks, trackGridColumns) { filteredTracks.chunked(trackGridColumns) }
-    val albums = remember(
-        uiState.tracks,
-        uiState.sortOption,
-        uiState.sortAscending,
-        uiState.albumSortOption,
-        uiState.albumSortAscending,
-        uiState.hideAlbumSingles
-    ) { uiState.albums }
+    val filteredTrackRows = remember(filteredTracks, trackGridColumns, uiState.trackViewStyle) {
+        if (uiState.trackViewStyle == TrackViewStyle.GRID_2) filteredTracks.chunked(trackGridColumns) else emptyList()
+    }
+    val albumState = remember(
+        uiState.tracks, uiState.sortOption, uiState.sortAscending,
+        uiState.albumSortOption, uiState.albumSortAscending, uiState.hideAlbumSingles
+    ) { mutableStateOf<List<MusicAlbum>?>(null) }
+    val needAlbums = openedAlbumKey != null || selectedTab == LibraryTab.ALBUMS ||
+        visibleLibraryTabs.getOrNull(libraryPagerState.targetPage) == LibraryTab.ALBUMS ||
+        drawerState.isOpen || drawerState.targetValue == DrawerValue.Open ||
+        adaptive.navMode == AdaptiveNavMode.PERMANENT_DRAWER
+    LaunchedEffect(albumState, needAlbums) {
+        if (needAlbums && albumState.value == null) {
+            albumState.value = withContext(Dispatchers.Default) { uiState.albums }
+        }
+    }
+    val albums = albumState.value.orEmpty()
     val filteredAlbums = remember(albums, uiState.searchQuery) {
         val q = uiState.searchQuery.trim()
         if (q.isBlank()) albums else albums.filter { it.name.contains(q, true) || it.artistSummary.contains(q, true) }
@@ -879,7 +953,11 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     val openedPlaylist = remember(uiState.playlists, openedPlaylistId) { openedPlaylistId?.let { id -> uiState.playlists.firstOrNull { it.id == id } } }
 
     val activeAlbumTracks = remember(openedAlbum, uiState.tracks, uiState.searchQuery, uiState.sortOption, uiState.sortAscending) {
-        openedAlbum?.let { uiState.tracksForAlbum(it.key) } ?: emptyList()
+        val q = uiState.searchQuery.trim()
+        val tracks = openedAlbum?.tracks.orEmpty()
+        if (q.isEmpty()) tracks else tracks.filter {
+            it.title.contains(q, true) || it.artist.contains(q, true) || it.album.contains(q, true)
+        }
     }
     val activePlaylistTracks = remember(openedPlaylist, uiState.tracks, uiState.searchQuery) {
         openedPlaylist?.let { uiState.tracksForPlaylist(it, applySearch = true) } ?: emptyList()
@@ -892,6 +970,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         else -> emptyList()
     }
 
+    val latestTracksReady by rememberUpdatedState(searchResult.value != null)
     val latestFilteredTracks by rememberUpdatedState(filteredTracks)
     val latestAlbumTracks by rememberUpdatedState(activeAlbumTracks)
     val latestPlaylistTracks by rememberUpdatedState(activePlaylistTracks)
@@ -900,13 +979,16 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     val latestTrackViewStyle by rememberUpdatedState(uiState.trackViewStyle)
     val latestTrackGridColumns by rememberUpdatedState(trackGridColumns)
 
-    LaunchedEffect(openedAlbumKey, openedAlbum) { if (openedAlbumKey != null && openedAlbum == null) openedAlbumKey = null }
+    LaunchedEffect(openedAlbumKey, openedAlbum, albumState.value != null) {
+        if (albumState.value != null && openedAlbumKey != null && openedAlbum == null) openedAlbumKey = null
+    }
     LaunchedEffect(openedPlaylistId, openedPlaylist) { if (openedPlaylistId != null && openedPlaylist == null) openedPlaylistId = null }
     LaunchedEffect(selectedTab, openedAlbumKey, openedPlaylistId) { selectedTrackIds = emptySet() }
 
     LaunchedEffect(locateRequestNonce) {
         if (locateRequestNonce == 0) return@LaunchedEffect
         val targetId = uiState.currentTrack?.id ?: return@LaunchedEffect
+        snapshotFlow { latestTracksReady }.first { it }
         delay(80L)
         when {
             latestOpenedAlbum != null -> {
@@ -985,16 +1067,17 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     BackHandler(enabled = isDurakOpen && !isBlockingPrankActive) { isDurakOpen = false }
     BackHandler(enabled = isZombieOpen && !isBlockingPrankActive) { isZombieOpen = false }
     BackHandler(enabled = isNamelessDeityOpen && !isBlockingPrankActive) { isNamelessDeityOpen = false }
-    BackHandler(enabled = selectedTab == LibraryTab.YANDEX_MUSIC && yandexAccountState.openedPlaylist != null && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
+    BackHandler(enabled = isVisualNovelOpen && !isBlockingPrankActive) { isVisualNovelOpen = false }
+    BackHandler(enabled = selectedTab == LibraryTab.YANDEX_MUSIC && yandexNav.second && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
         YandexMusicManager.closePlaylist()
     }
-    BackHandler(enabled = selectedTab == LibraryTab.SPOTIFY && spotifyAccountState.openedPlaylist != null && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
+    BackHandler(enabled = selectedTab == LibraryTab.SPOTIFY && spotifyNav.second && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
         SpotifyManager.closePlaylist()
     }
-    BackHandler(enabled = selectedTab == LibraryTab.SOUNDCLOUD && soundCloudAccountState.openedPlaylist != null && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
+    BackHandler(enabled = selectedTab == LibraryTab.SOUNDCLOUD && soundCloudNav.second && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
         SoundCloudManager.closePlaylist()
     }
-    BackHandler(enabled = selectedTab == LibraryTab.YOUTUBE_MUSIC && youTubeAccountState.openedPlaylist != null && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
+    BackHandler(enabled = selectedTab == LibraryTab.YOUTUBE_MUSIC && youTubeNav.second && !isFullPlayerOpen && !isAnyGameOpen && !isBlockingPrankActive) {
         YouTubeMusicManager.closePlaylist()
     }
     BackHandler(enabled = isGachaOpen && !isBlockingPrankActive) { isGachaOpen = false }
@@ -1101,8 +1184,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                     appVersion = appVersion,
                     currentAppIcon = currentAppIcon,
                     accountAuth = GlobalLeaderboardManager.authState,
-                    messengerAvatarUrl = messengerState.myProfile?.avatarUrl.orEmpty(),
-                    messengerAvatarColor = messengerState.myProfile?.avatarColor ?: "#E63956",
+                    messengerAvatarUrl = messengerAvatar.first.orEmpty(),
+                    messengerAvatarColor = messengerAvatar.second ?: "#E63956",
                     onOpenAccount = {
                         uiScope.launch { drawerState.close() }
                         isAccountManagementDialogOpen = true
@@ -1480,7 +1563,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                             TetoSpeedDialFab(
                                 expanded = isTetoFabExpanded,
                                 isGlitchTheme = isGlitchTheme,
-                                unreadChatCount = messengerState.totalUnreadCount,
+                                unreadChatCount = messengerBadge,
                                 onToggleExpanded = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     isTetoFabExpanded = !isTetoFabExpanded
@@ -1556,7 +1639,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         ) {
                             when {
-                                uiState.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                                uiState.isLoading || (openedAlbumKey != null && albumState.value == null) ->
+                                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
 
                                 openedAlbum != null -> {
                                     if (activeAlbumTracks.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
@@ -1796,7 +1880,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             }
 
                                             LibraryTab.TRACKS -> {
-                                                if (filteredTracks.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
+                                                if (searchResult.value == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                                                else if (filteredTracks.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
                                                 else AdaptiveContentContainer {
                                                 LazyColumn(state = mainTracksListState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 76.dp)) {
                                                     when (uiState.trackViewStyle) {
@@ -1854,7 +1939,8 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             }
 
                                             LibraryTab.ALBUMS -> {
-                                                if (filteredAlbums.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
+                                                if (albumState.value == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                                                else if (filteredAlbums.isEmpty()) EmptyLibraryView(uiState.searchQuery.isNotBlank(), viewModel::loadLocalMusic)
                                                 else when (uiState.albumViewStyle) {
                                                     AlbumViewStyle.GRID_2, AlbumViewStyle.GRID_3 -> {
                                                         val isCompact = uiState.albumViewStyle == AlbumViewStyle.GRID_3
@@ -1909,7 +1995,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             LibraryTab.PLAYLISTS -> {
                                                 PlaylistsTabView(
                                                     filteredPlaylists, uiState.searchQuery.isNotBlank(),
-                                                    resolvePreviewCover = { uiState.tracksForPlaylist(it, false).firstOrNull()?.albumArtUri },
+                                                    resolvePreviewCover = { uiState.previewCover(it) },
                                                     resolveCount = { uiState.trackCountForPlaylist(it) },
                                                     onCreatePlaylist = { pendingTracksForNewPlaylist = emptyList(); isCreatePlaylistDialogOpen = true },
                                                     onOpenPlaylist = { pl ->
@@ -2261,6 +2347,46 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             }
         }
 
+        AnimatedVisibility(visible = isVisualNovelOpen, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
+            val batteryPct = remember(isVisualNovelOpen, uiState.currentTrack?.id) {
+                runCatching {
+                    val bm = context.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+                    val lvl = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                    if (lvl in 1..100) "$lvl%" else "78%"
+                }.getOrDefault("78%")
+            }
+            val nowTime = remember(isVisualNovelOpen, uiState.currentTrack?.id) {
+                java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
+            }
+            val vnTelemetry = remember(
+                nowTime,
+                batteryPct,
+                uiState.tracks.size,
+                uiState.currentTrack?.title,
+                uiState.appTheme,
+                gachaState.crystals,
+                gachaState.ownedItemIds
+            ) {
+                VnTelemetry(
+                    timeText = nowTime,
+                    batteryText = batteryPct,
+                    tracksCount = uiState.tracks.size,
+                    currentTrackTitle = uiState.currentTrack?.title?.takeIf { it.isNotBlank() } ?: "тишина",
+                    themeTitle = uiState.appTheme.title,
+                    gachaCoins = gachaState.crystals,
+                    gachaFiveStarCount = GachaCatalog.ITEMS_5.count { it.id in gachaState.ownedItemIds }
+                )
+            }
+            VisualNovelScreen(
+                telemetry = vnTelemetry,
+                currentTrackTitle = uiState.currentTrack?.title,
+                isPlaying = uiState.isPlaying,
+                onTogglePlayPause = viewModel::togglePlayPause,
+                onSkipNext = viewModel::skipNext,
+                onClose = { isVisualNovelOpen = false }
+            )
+        }
+
         AnimatedVisibility(visible = isGachaOpen, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
             GachaScreen(
                 currentTrack = uiState.currentTrack,
@@ -2274,7 +2400,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
         }
 
         AnimatedVisibility(visible = isGlobalChatOpen, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
-            val chatPlaybackSync by viewModel.playbackSync.collectAsState()
+            val chatPlaybackSync by viewModel.playbackSync.collectAsStateWithLifecycle()
             var chatLivePosMs by remember { mutableStateOf(0L) }
             val chatLiveDurMs = if (chatPlaybackSync.durationMs > 0L) chatPlaybackSync.durationMs else (uiState.currentTrack?.durationMs ?: 0L)
             LaunchedEffect(chatPlaybackSync, chatLiveDurMs) {
@@ -2762,6 +2888,11 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         }
                                         .verticalScroll(soloScrollState)
                                 ) {
+                                    CompactGameItem(icon = Icons.Rounded.MenuBook, title = "Визуальная новелла", subtitle = "Baka Backer • 5 дней • 7 концовок") {
+                                        GachaManager.recordMiniGamePlayed(context)
+                                        isArcadeDialogOpen = false; isVisualNovelOpen = true
+                                    }
+                                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
                                     CompactGameItem(icon = Icons.Rounded.Piano, title = "Baka Sekai (4K)", subtitle = "Ритм-игра • 4 клавиши • 4 сложности") {
                                         GachaManager.recordMiniGamePlayed(context)
                                         isArcadeDialogOpen = false; isSekaiOpen = true
@@ -6190,7 +6321,7 @@ private fun SmoothMiniProgressBar(
     playbackSyncFlow: StateFlow<PlaybackSyncState>,
     isClockActive: Boolean
 ) {
-    val sync by playbackSyncFlow.collectAsState()
+    val sync by playbackSyncFlow.collectAsStateWithLifecycle()
     val safeDuration = (sync.durationMs.takeIf { it > 0L } ?: fallbackDurationMs).coerceAtLeast(1L)
     val clock = rememberSmoothPlaybackClock(sync, safeDuration, isActive = isClockActive)
     val primaryColor = MaterialTheme.colorScheme.primary
@@ -6321,7 +6452,7 @@ private fun FullScreenPlayer(
     onQueueOpenRequestConsumed: () -> Unit = {}
 ) {
     val queueItems = playbackQueue.items
-    val sync by playbackSyncFlow.collectAsState()
+    val sync by playbackSyncFlow.collectAsStateWithLifecycle()
 
     var showLyrics by remember { mutableStateOf(false) }
     var isQueueOpen by remember { mutableStateOf(openQueueOnStart) }
@@ -7351,25 +7482,27 @@ private fun PreloadAdjacentCovers(
     val context = LocalContext.current
     val decodeSize = if (coverStyle == CoverStyle.VINYL && !isGradientMode) 480 else 640
     val items = queue.items
+    val policy = (context.applicationContext as BakaBackerApp).coverCachePolicy
     LaunchedEffect(pagerState, items, decodeSize) {
         if (items.isEmpty()) return@LaunchedEffect
         snapshotFlow { pagerState.settledPage to pagerState.isScrollInProgress }
             .distinctUntilChanged()
-            .collect { (centerIndex, scrolling) ->
-                if (scrolling) return@collect
+            .collectLatest { (centerIndex, scrolling) ->
+                if (scrolling) return@collectLatest
                 delay(80L)
                 val loader = context.imageLoader
-                val offsets = intArrayOf(1, -1, 2, -2)
-                for (off in offsets) {
-                    val uri = items.getOrNull(centerIndex + off)?.track?.albumArtUri ?: continue
-                    val req = ImageRequest.Builder(context)
-                        .data(uri)
-                        .size(decodeSize)
-                        .memoryCacheKey("art_${uri}_$decodeSize")
-                        .allowHardware(true)
-                        .allowRgb565(true)
-                        .build()
-                    loader.enqueue(req)
+                val covers = policy.adjacent(centerIndex, items.size) { items[it].track.albumArtUri }
+                coroutineScope {
+                    for (uri in covers) launch {
+                        val req = ImageRequest.Builder(context)
+                            .data(uri)
+                            .size(decodeSize)
+                            .memoryCacheKey("art_${uri}_$decodeSize")
+                            .allowHardware(true)
+                            .allowRgb565(true)
+                            .build()
+                        loader.execute(req)
+                    }
                 }
             }
     }

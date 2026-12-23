@@ -205,6 +205,7 @@ class AndroidPlatformBridge(private val app: Application) : PlatformBridge {
     ): Boolean {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        var scratch = ByteArray(0)
         try {
             extractor.setDataSource(context, uri, null)
             var audioTrackIndex = -1
@@ -279,11 +280,11 @@ class AndroidPlatformBridge(private val app: Application) : PlatformBridge {
                         if (outBuf != null && bufferInfo.size > 0) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val bytes = ByteArray(bufferInfo.size)
-                            outBuf.get(bytes)
+                            if (scratch.size < bufferInfo.size) scratch = ByteArray(bufferInfo.size)
+                            outBuf.get(scratch, 0, bufferInfo.size)
                             val progress = (lastInputPtsUs.toFloat() / durationUs).coerceIn(0f, 1f)
                             stop = !sink.onChunk(
-                                PcmChunk(bufferInfo.presentationTimeUs, progress, sampleRate, channels, encoding, bytes, 0, bytes.size)
+                                PcmChunk(bufferInfo.presentationTimeUs, progress, sampleRate, channels, encoding, scratch, 0, bufferInfo.size)
                             )
                         }
                         codec.releaseOutputBuffer(outIdx, false)
