@@ -34,6 +34,9 @@ interface PlayerTransport {
     fun setMediaItems(items: List<TransportItem>, startIndex: Int, startPositionMs: Long)
     fun addMediaItems(items: List<TransportItem>)
     fun addMediaItems(index: Int, items: List<TransportItem>)
+    /** Индексы остаются абсолютными, даже когда старые элементы волны выгружены из декодера. */
+    fun trimWaveHistory(itemAt: (Int) -> TransportItem) {}
+    fun restoreWaveHistory() {}
     fun removeMediaItem(index: Int)
     fun getMediaItemAt(index: Int): TransportItem
 

@@ -230,8 +230,8 @@ object YouTubeMusicApi {
         val expiresAtRealtimeMs: Long
     )
 
-    private val audioCache = ConcurrentHashMap<String, CachedAudio>()
-    private val qualityLabelCache = ConcurrentHashMap<String, String>()
+    private val audioCache = boundedPlayerCache<String, CachedAudio>(96)
+    private val qualityLabelCache = boundedPlayerCache<String, String>(256)
     private val visitorDataLock = Any()
     /**
      * Кому YouTube отказал полным запросом потока (403): «клиент|видео» → до какого момента

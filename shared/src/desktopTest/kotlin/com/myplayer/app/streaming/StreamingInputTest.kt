@@ -96,6 +96,7 @@ class StreamingInputTest {
         try {
             val hls = HLS_FIXTURES.firstOrNull { path.startsWith("/${it.first}/") }
             when {
+                path == "/headers" -> Thread.sleep(5_000)
                 path == "/gone" -> send(410, ByteArray(0), emptyMap())
 
                 // обещает длинный ответ, но не отдаёт ни байта, пока клиент не закроет соединение
@@ -276,6 +277,44 @@ class StreamingInputTest {
         assertEquals("https://service.example/", request.header("referer"), "Referer")
         assertEquals("desktop", request.header("x-client-note"), "произвольный заголовок")
         assertEquals("identity", request.header("accept-encoding"), "сжатые ответы ломают диапазоны")
+    }
+
+    @Test
+    fun `close stops a pending request and does not reconnect`() {
+        for (path in listOf("/headers", "/stall")) {
+            val input = HttpMediaInput(url(path))
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                val read = pool.submit<Boolean> {
+                    try {
+                        input.read(ByteArray(8), 0, 8)
+                        false
+                    } catch (_: IOException) { true }
+                }
+                val start = System.nanoTime()
+                while (requestsTo(path).isEmpty() && System.nanoTime() - start < 3_000_000_000L) Thread.sleep(5)
+                if (path == "/stall") Thread.sleep(100)
+                input.close()
+                assertTrue(read.get(2, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(1, requestsTo(path).size)
+            } finally {
+                input.close()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun `zero read and seek to current position preserve the response`() {
+        serve("seek.bin", ByteArray(100) { it.toByte() })
+        HttpMediaInput(url("/range/seek.bin")).use { input ->
+            assertEquals(0, input.read(ByteArray(0), 0, 0))
+            assertEquals(0, requestsTo("/range/seek.bin").size)
+            readExactly(input, 20)
+            assertEquals(20L, input.seek(0, MediaInput.SEEK_CUR))
+            assertContentEquals(byteArrayOf(20, 21), readExactly(input, 2))
+            assertEquals(1, requestsTo("/range/seek.bin").size)
+        }
     }
 
     @Test

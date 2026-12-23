@@ -22,6 +22,14 @@ interface PlatformBridge {
     /** Контекст приложения. */
     fun appContext(): Context
 
+    fun coverCachePolicy(): CoverCachePolicy = CoverCachePolicy(lowRam = false, memoryClassMb = 512)
+    fun batteryPercent(): Int? = null
+
+    /** Фоновый анализ может подождать, пока настольный плеер занят игрой. */
+    suspend fun awaitAnalysisSlot() = Unit
+    fun onArcadeChanged(open: Boolean) = Unit
+    fun onPlayerVisible(visible: Boolean) = Unit
+
     /**
      * Подключает транспорт сервисного плеера (на Android — MediaController к PlaybackService).
      * [onConnected] вызывается в UI-потоке; null — подключиться не удалось.
@@ -46,6 +54,8 @@ interface PlatformBridge {
      * [onLongClick]. Android — без изменений.
      */
     fun rightClickModifier(onLongClick: (() -> Unit)?): Modifier = Modifier
+
+    fun modifiedTrackClick(toggle: () -> Unit, extend: () -> Unit): Modifier = Modifier
 
     /**
      * Полоса прокрутки у правого края прокручиваемой области (Desktop). С [reserveSpace] полоса сама
@@ -75,6 +85,9 @@ interface PlatformBridge {
 
     /** Локальная медиатека (на Android — MediaStore, на Desktop — выбранные папки с музыкой). */
     fun queryLocalAudioTracks(context: Context): List<AudioTrack>
+
+    /** Явный запрос пользователя обходит кэш наблюдаемых папок. */
+    fun refreshLocalAudioTracks(context: Context): List<AudioTrack> = queryLocalAudioTracks(context)
 
     /**
      * Треки по адресам, пришедшим извне (перетаскивание, системная медиасессия): локальные файлы
@@ -160,7 +173,7 @@ class PcmChunk(
     val length: Int
 )
 
-/** Приёмник PCM: false — прекратить декодирование (анализу хватило данных). */
+/** Обработать данные синхронно. Массив bytes переиспользуется после возврата. false останавливает декодер. */
 fun interface PcmSink {
     fun onChunk(chunk: PcmChunk): Boolean
 }

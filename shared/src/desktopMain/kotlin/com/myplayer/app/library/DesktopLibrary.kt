@@ -1,6 +1,8 @@
 package com.myplayer.app.library
 
 import android.content.Context
+import com.myplayer.app.AppCommand
+import com.myplayer.app.AppCommands
 import com.myplayer.app.compat.AndroidCompatEnv
 
 /**
@@ -19,7 +21,7 @@ internal object DesktopLibrary {
     @Synchronized
     fun ensureInitialized(context: Context): MusicLibrary {
         instance?.let { return it }
-        val created = MusicLibrary(context)
+        val created = MusicLibrary(context, onFilesChanged = { AppCommands.send(AppCommand.ReloadLibrary) })
         AndroidCompatEnv.mediaAudioLibrary = { created.mediaRows() }
         AndroidCompatEnv.mediaAlbumArt = { albumId -> created.albumArt(albumId) }
         created.startWatching()

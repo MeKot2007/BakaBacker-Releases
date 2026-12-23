@@ -19,6 +19,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 @UnstableApi
 class Media3PlayerTransport(private val player: Player) : PlayerTransport {
 
+    // Храним только метаданные старых треков волны, без MediaSource и Timeline обеих дек.
+    private val history = ArrayList<TransportItem>()
     private val listeners = CopyOnWriteArrayList<PlayerTransport.Listener>()
 
     private val mediaListener = object : Player.Listener {
@@ -35,18 +37,22 @@ class Media3PlayerTransport(private val player: Player) : PlayerTransport {
         }
 
         override fun onRepeatModeChanged(repeatMode: Int) {
+            if (repeatMode == Player.REPEAT_MODE_ALL) restoreWaveHistory()
             for (listener in listeners) listener.onRepeatModeChanged(repeatMode)
         }
 
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            if (shuffleModeEnabled) restoreWaveHistory()
             for (listener in listeners) listener.onShuffleModeEnabledChanged(shuffleModeEnabled)
         }
 
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            if (timeline.isEmpty) history.clear()
             for (listener in listeners) listener.onTimelineChanged(reason)
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (player.currentMediaItemIndex in 0..4) restoreWaveHistory()
             val item = mediaItem?.let { toTransportItem(it) }
             for (listener in listeners) listener.onMediaItemTransition(item, reason)
         }
@@ -62,8 +68,9 @@ class Media3PlayerTransport(private val player: Player) : PlayerTransport {
         }
     }
 
-    override val mediaItemCount: Int get() = player.mediaItemCount
-    override val currentMediaItemIndex: Int get() = player.currentMediaItemIndex
+    override val mediaItemCount: Int get() = history.size + player.mediaItemCount
+    override val currentMediaItemIndex: Int get() =
+        player.currentMediaItemIndex.let { if (it < 0) it else it + history.size }
     override val currentMediaItem: TransportItem? get() = player.currentMediaItem?.let { toTransportItem(it) }
     override val duration: Long get() = player.duration
     override val currentPosition: Long get() = player.currentPosition
@@ -77,11 +84,13 @@ class Media3PlayerTransport(private val player: Player) : PlayerTransport {
     override var repeatMode: Int
         get() = player.repeatMode
         set(value) {
+            if (value == Player.REPEAT_MODE_ALL) restoreWaveHistory()
             player.repeatMode = value
         }
     override var shuffleModeEnabled: Boolean
         get() = player.shuffleModeEnabled
         set(value) {
+            if (value) restoreWaveHistory()
             player.shuffleModeEnabled = value
         }
 
@@ -92,6 +101,7 @@ class Media3PlayerTransport(private val player: Player) : PlayerTransport {
     override fun release() = player.release()
 
     override fun setMediaItems(items: List<TransportItem>, startIndex: Int, startPositionMs: Long) {
+        history.clear()
         player.setMediaItems(items.map { toMediaItem(it) }, startIndex, startPositionMs)
     }
 
@@ -100,24 +110,59 @@ class Media3PlayerTransport(private val player: Player) : PlayerTransport {
     }
 
     override fun addMediaItems(index: Int, items: List<TransportItem>) {
+        restoreWaveHistory()
         player.addMediaItems(index, items.map { toMediaItem(it) })
     }
 
-    override fun removeMediaItem(index: Int) = player.removeMediaItem(index)
+    override fun trimWaveHistory(itemAt: (Int) -> TransportItem) {
+        if (player.shuffleModeEnabled || player.repeatMode == Player.REPEAT_MODE_ALL ||
+            !player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return
+        val current = player.currentMediaItemIndex
+        if (current < 96 || current >= player.mediaItemCount) return
+        val count = current - 48
+        val offset = history.size
+        val archived = List(count) { itemAt(offset + it) }
+        // MediaController может синхронно вызвать onTimelineChanged из removeMediaItems.
+        val mediaItemCountBeforeTrim = player.mediaItemCount
+        history.addAll(archived)
+        player.removeMediaItems(0, count)
+        if (player.mediaItemCount == mediaItemCountBeforeTrim) history.subList(offset, history.size).clear()
+    }
 
-    override fun getMediaItemAt(index: Int): TransportItem = toTransportItem(player.getMediaItemAt(index))
+    override fun restoreWaveHistory() {
+        if (history.isEmpty() || !player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return
+        val previous = history.toList()
+        val activeCount = player.mediaItemCount
+        history.clear()
+        player.addMediaItems(0, previous.map { toMediaItem(it) })
+        if (player.mediaItemCount == activeCount) history.addAll(previous)
+    }
+
+    override fun removeMediaItem(index: Int) {
+        if (index < history.size) history.removeAt(index)
+        else player.removeMediaItem(index - history.size)
+    }
+
+    override fun getMediaItemAt(index: Int): TransportItem =
+        if (index < history.size) history[index] else toTransportItem(player.getMediaItemAt(index - history.size))
 
     override fun seekTo(positionMs: Long) = player.seekTo(positionMs)
 
-    override fun seekTo(mediaItemIndex: Int, positionMs: Long) = player.seekTo(mediaItemIndex, positionMs)
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        if (mediaItemIndex < history.size) restoreWaveHistory()
+        if (mediaItemIndex >= history.size) player.seekTo(mediaItemIndex - history.size, positionMs)
+    }
 
     override fun seekToNextMediaItem() = player.seekToNextMediaItem()
 
-    override fun seekToPreviousMediaItem() = player.seekToPreviousMediaItem()
+    override fun seekToPreviousMediaItem() {
+        if (player.currentMediaItemIndex <= 1) restoreWaveHistory()
+        player.seekToPreviousMediaItem()
+    }
 
     override fun hasNextMediaItem(): Boolean = player.hasNextMediaItem()
 
-    override fun hasPreviousMediaItem(): Boolean = player.hasPreviousMediaItem()
+    override fun hasPreviousMediaItem(): Boolean = history.isNotEmpty() || player.hasPreviousMediaItem()
 
     /** Обход Timeline по порядку воспроизведения (с учётом перемешивания). */
     override fun getPlaybackOrder(): List<Int> {
@@ -125,15 +170,16 @@ class Media3PlayerTransport(private val player: Player) : PlayerTransport {
         val timeline = player.currentTimeline
         val shuffle = player.shuffleModeEnabled
         if (timeline.isEmpty || timeline.windowCount != count) return emptyList()
-        val order = ArrayList<Int>(count)
+        val order = ArrayList<Int>(mediaItemCount)
+        order.addAll(history.indices)
         var index = timeline.getFirstWindowIndex(shuffle)
         var guard = 0
         while (index != C_INDEX_UNSET && guard < count) {
-            if (index in 0 until count) order.add(index)
+            if (index in 0 until count) order.add(index + history.size)
             index = timeline.getNextWindowIndex(index, Player.REPEAT_MODE_OFF, shuffle)
             guard++
         }
-        return if (order.size == count) order else emptyList()
+        return if (order.size == mediaItemCount) order else emptyList()
     }
 
     override fun addListener(listener: PlayerTransport.Listener) {

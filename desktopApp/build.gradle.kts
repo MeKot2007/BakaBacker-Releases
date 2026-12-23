@@ -33,13 +33,22 @@ tasks.named("check") {
     dependsOn(":shared:desktopTest", ":androidCompat:test")
 }
 
+// JBR, на котором работает Gradle, может не содержать jpackage и заголовки JNI.
+// Собираем образ на том же полном JDK 21, которым компилируется приложение.
+val desktopJdk = javaToolchains.compilerFor {
+    languageVersion.set(JavaLanguageVersion.of(21))
+}
+
 compose.desktop {
     application {
+        javaHome = desktopJdk.get().metadata.installationPath.asFile.absolutePath
         mainClass = "com.myplayer.app.desktop.MainKt"
 
         // нативные библиотеки (аудиомост, FFmpeg, Skiko) загружаются из безымянного модуля:
         // без этого разрешения JDK 24+ откажет в System::load
-        jvmArgs += "--enable-native-access=ALL-UNNAMED"
+        // При запуске с небольшой библиотекой не резервируем крупную начальную кучу.
+        // Максимум по-прежнему определяет JVM исходя из доступной памяти.
+        jvmArgs += listOf("--enable-native-access=ALL-UNNAMED", "-Xms32m")
 
         nativeDistributions {
             // Форматы под каждую ОС: .msi/.exe (Windows), .deb/.AppImage (Linux), .dmg (macOS)

@@ -65,6 +65,64 @@ class DeckTest {
     }
 
     @Test
+    fun `memory ceiling preserves decoding headroom for multichannel hi-res`() {
+        val params = request("mem://multichannel")
+        val capacity = Deck.capacityFramesFor(192_000, 8, params)
+        assertTrue(capacity * 8L * 8 <= 96L * 1024 * 1024)
+        assertTrue(capacity - Deck.historyFrames(192_000, capacity, params) >= 192_000 * 5L)
+        assertEquals(441_000L, Deck.historyFrames(44_100, Deck.capacityFramesFor(44_100, 2, params), params))
+    }
+
+    @Test
+    fun `short buffer can prime without waiting for a reader and latest seek wins`() {
+        val (deck) = deck("mem://tiny" to chirpWav(8, 48_000))
+        try {
+            deck.load(DeckRequest(0, Uri.parse("mem://tiny"), 0, OutputFormat.FLOAT, 0,
+                { 0 }, forwardMs = 10, backBufferMs = 10, startBufferMs = 60))
+            assertTrue(awaitDeck { deck.status == Deck.STATUS_READY })
+            assertTrue(deck.framesAhead(0) >= 2880)
+            repeat(50) { deck.load(request("mem://tiny", it * 40_000L)) }
+            val generation = deck.load(request("mem://tiny", 4_000_000L))
+            assertTrue(awaitDeck { deck.status == Deck.STATUS_READY && deck.generation == generation })
+            assertEquals(4_000_000L, deck.originUs)
+            assertNull(deck.error)
+        } finally {
+            release()
+        }
+    }
+
+    @Test
+    fun `each freshly created decoder thread can accept its very first request`() {
+        val wav = chirpWav(1, 8_000)
+        repeat(24) {
+            Deck("first-load-$it") { FileLikeMemoryInput(wav) }.use { deck ->
+                deck.load(request("mem://first"))
+                assertTrue(awaitDeck { deck.status == Deck.STATUS_READY })
+                assertTrue(deck.ring.contains(0L))
+            }
+        }
+    }
+
+    @Test
+    fun `idle deck releases PCM after end of input and can load again`() {
+        val (deck, opens) = deck("mem://a" to chirpWav(2, 44_100))
+        try {
+            deck.load(request("mem://a"))
+            assertTrue(awaitDeck { deck.endOfInput && deck.status == Deck.STATUS_READY })
+            assertTrue(deck.ring.allocatedBytes() > 0)
+            deck.cancel()
+            assertTrue(awaitDeck { deck.ring.capacityFrames == 0 })
+            assertEquals(0L, deck.ring.allocatedBytes())
+            deck.load(request("mem://a"))
+            assertTrue(awaitDeck { deck.status == Deck.STATUS_READY && deck.ring.contains(0) })
+            assertEquals(1, opens.get())
+        } finally {
+            release()
+        }
+        assertEquals(0L, deck.ring.allocatedBytes())
+    }
+
+    @Test
     fun `cancel keeps the decoder for the next request to the same source`() {
         val wav = chirpWav(10, 44_100)
         val (deck, opens, inputs) = deck("mem://a" to wav)

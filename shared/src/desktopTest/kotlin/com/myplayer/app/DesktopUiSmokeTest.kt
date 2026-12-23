@@ -18,7 +18,6 @@ import java.awt.Window
 import java.awt.event.KeyEvent
 import java.io.File
 import java.nio.file.Files
-import javax.swing.JComponent
 import javax.swing.SwingUtilities
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -40,8 +39,10 @@ class DesktopUiSmokeTest {
         SilentAudio.install()
         startDesktopPlatform(appName = APP_NAME, dataDir = dataDir)
         try {
+            val started = System.nanoTime()
             startDesktopMainActivity()
             val first = awaitWindow()
+            println("PERF mainWindowMs=${(System.nanoTime() - started) / 1_000_000}")
             Thread.sleep(2_000)
             checkWindow(first)
             close(first)
@@ -69,6 +70,28 @@ class DesktopUiSmokeTest {
             Thread.sleep(4_000)
             checkWindow(second)
             checkEscape(second)
+            for (size in listOf(Dimension(780, 620), Dimension(1180, 760))) {
+                SwingUtilities.invokeAndWait { second.size = size }
+                assertTrue(awaitPlayer { second.size == size })
+                Thread.sleep(400)
+                awaitFound(second, "Треки потерялись после изменения размера", "Трек 1", present = true)
+            }
+            val shell = com.myplayer.app.system.DesktopShell
+            val wasAvailable = shell.trayAvailable
+            try {
+                shell.trayAvailable = true
+                SwingUtilities.invokeAndWait {
+                    second.dispatchEvent(java.awt.event.WindowEvent(second, java.awt.event.WindowEvent.WINDOW_CLOSING))
+                }
+                assertTrue(awaitPlayer { !second.isVisible && second.isDisplayable })
+                assertTrue(awaitPlayer { !com.myplayer.app.system.DesktopPerformance.state.value.visible })
+                shell.showMainWindow()
+                assertTrue(awaitPlayer { second.isShowing })
+            } finally {
+                shell.trayAvailable = wasAvailable
+            }
+            assertTrue(awaitPlayer { com.myplayer.app.system.DesktopPerformance.state.value.visible })
+            awaitFound(second, "После возврата не видно треков", "Трек 1", present = true)
             close(second)
         } finally {
             dataDir.deleteRecursively()
@@ -99,6 +122,9 @@ class DesktopUiSmokeTest {
 
         click(window, "Открыть меню игр и чата")
         awaitFound(window, "меню Тето не раскрылось", "Свернуть меню", present = true)
+        // SideEffect активирует BackHandler, затем мост подписывается в следующем кадре.
+        assertTrue(awaitPlayer { com.myplayer.app.compat.DesktopBackDispatcher.hasEnabledCallbacks() })
+        Thread.sleep(250)
         pressEscape(window)
         awaitFound(window, "Esc не свернул меню Тето", "Свернуть меню", present = false)
         awaitFound(window, "после Esc кнопка Тето снова закрыта", "Открыть меню игр и чата", present = true)
@@ -112,10 +138,14 @@ class DesktopUiSmokeTest {
 
     /** Настоящее событие клавиатуры: его получает тот же компонент, что слушает клавиши пользователя. */
     private fun pressEscape(window: Window) = SwingUtilities.invokeAndWait {
-        val target = keyTarget(window) ?: throw AssertionError("компонент сцены без слушателя клавиш")
+        // На Windows Skia использует также heavyweight Canvas. Отправляем событие
+        // только компоненту тестового окна, даже если пользователь переключил фокус.
+        val target = keyTarget(window) ?: window.focusOwner ?: window.mostRecentFocusOwner
+            ?: throw AssertionError("компонент сцены без слушателя клавиш")
+        val manager = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager()
         val now = System.currentTimeMillis()
-        target.dispatchEvent(KeyEvent(target, KeyEvent.KEY_PRESSED, now, 0, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED))
-        target.dispatchEvent(KeyEvent(target, KeyEvent.KEY_RELEASED, now, 0, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED))
+        manager.redispatchEvent(target, KeyEvent(target, KeyEvent.KEY_PRESSED, now, 0, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED))
+        manager.redispatchEvent(target, KeyEvent(target, KeyEvent.KEY_RELEASED, now, 0, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED))
     }
 
     /** Ждёт, пока элемент с таким текстом или описанием появится (или исчезнет). */
@@ -141,7 +171,7 @@ class DesktopUiSmokeTest {
 
     /** Компонент, на который сцена повесила слушателя клавиш. */
     private fun keyTarget(component: Component): Component? {
-        if (component is JComponent && component.keyListeners.any { it.javaClass.name.startsWith("androidx.compose.ui.scene") }) {
+        if (component.keyListeners.any { it.javaClass.name.startsWith("androidx.compose.ui.scene") }) {
             return component
         }
         if (component is Container) {

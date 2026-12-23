@@ -111,6 +111,7 @@ kotlin {
             // Зависимости перенесённого общего кода и WebView-клиентов — те же версии, что в :app
             implementation("io.coil-kt:coil-compose:2.7.0")
             implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+            implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
             implementation(libs.androidx.activity.compose)
             implementation(libs.androidx.core.ktx)
             implementation("androidx.datastore:datastore-preferences:1.1.1")
@@ -243,7 +244,7 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
                     "ole32.lib", "user32.lib", "advapi32.lib"),
                 listOf("clang++", "--target=x86_64-w64-mingw32", "-std=c++17", "-shared", "-O2", *includes.toTypedArray(),
                     source.absolutePath, "-o", library.absolutePath, "-lole32", "-luser32", "-ladvapi32",
-                    "-static-libstdc++", "-static-libgcc")
+                    "-static", "-static-libstdc++", "-static-libgcc")
             )
         } else {
             listOf("clang++", "g++", "c++").map { compiler ->
@@ -278,12 +279,17 @@ abstract class BuildNativeAudioBridgeTask : DefaultTask() {
     }
 }
 
+// Встроенная JBR Android Studio может не содержать include/jni.h.
+// Берём заголовки из того же JDK 21, которым собираем код плеера.
+val nativeJdk = extensions.getByType<JavaToolchainService>().compilerFor {
+    languageVersion.set(JavaLanguageVersion.of(21))
+}
 val buildNativeAudioBridge = tasks.register<BuildNativeAudioBridgeTask>("buildNativeAudioBridge") {
     group = "build"
     description = "Собирает нативный аудиомост (ALSA/WASAPI) для текущей платформы"
     windows.set(hostOs.isWindows)
     arm64.set(isArm64)
-    javaHome.set(System.getProperty("java.home"))
+    javaHome.set(nativeJdk.map { it.metadata.installationPath.asFile.absolutePath })
     skip.set(skipNativeAudio || !nativeAudioRequested)
     required.set(requireNativeAudio || nativeAudioPackaging)
     sourceDirectory.set(layout.projectDirectory.dir("src/native/cpp"))

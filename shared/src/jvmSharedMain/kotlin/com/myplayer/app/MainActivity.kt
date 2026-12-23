@@ -5,7 +5,10 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.structuralEqualityPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -23,11 +26,16 @@ class MainActivity : ComponentActivity() {
         handleIncomingOAuthIntent(intent)
         setContent {
             val playerViewModel: PlayerViewModel = viewModel()
-            val uiState by playerViewModel.uiState.collectAsState()
+            val uiState by playerViewModel.uiState.collectAsStateWithLifecycle()
+            val appearance by remember(playerViewModel) {
+                derivedStateOf(structuralEqualityPolicy()) {
+                    Triple(uiState.appTheme, uiState.amoledBlack, uiState.vividTheme)
+                }
+            }
             MinimalPlayerTheme(
-                appTheme = uiState.appTheme,
-                amoledBlack = uiState.amoledBlack,
-                vividTheme = uiState.vividTheme
+                appTheme = appearance.first,
+                amoledBlack = appearance.second,
+                vividTheme = appearance.third
             ) {
                 // Брейкпоинты считаются от фактического размера корневого контейнера
                 ProvideAdaptiveLayout {
@@ -35,6 +43,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AppPlatform.current.onPlayerVisible(true)
+    }
+
+    override fun onStop() {
+        AppPlatform.current.onPlayerVisible(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -98,6 +98,16 @@ class CacheTest {
     }
 
     @Test
+    fun oversizedCoverDoesNotEvictThumbnails() {
+        val cache = MemoryCache.Builder(Context()).maxSizeBytes(160L).build()
+        cache.setValue("thumb", memoryValue(64L))
+        cache.setValue("large", memoryValue(1024L))
+        assertNotNull(cache.getValue("thumb"))
+        assertNull(cache.getValue("large"))
+        assertEquals(64L, cache.size)
+    }
+
+    @Test
     fun memoryCacheEvictsByWeightInBytes() {
         val cache = MemoryCache.Builder(Context())
             .maxSizeBytes(160L)

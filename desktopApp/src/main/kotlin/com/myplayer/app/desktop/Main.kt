@@ -1,5 +1,6 @@
 package com.myplayer.app.desktop
 
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.window.application
 import com.myplayer.app.startDesktopMainActivity
 import com.myplayer.app.startDesktopPlatform
@@ -11,7 +12,8 @@ fun main(args: Array<String>) {
     // единственный экземпляр, трей и обработчики будильника
     startDesktopPlatform(args = args.toList())
     application {
-        startDesktopMainActivity()
+        // Перекомпозиция оболочки не должна заново открывать скрытое в трей окно.
+        LaunchedEffect(Unit) { startDesktopMainActivity() }
         BakaBackerTray()
         BakaBackerWidget()
     }

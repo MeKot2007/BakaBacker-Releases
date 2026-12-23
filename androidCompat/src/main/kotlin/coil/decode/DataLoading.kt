@@ -39,7 +39,7 @@ private const val COIL_REQUEST_TIMEOUT_SECONDS = 15L
  * Загружает значение для запроса: раздаёт источники по типу данных.
  * Выполняется в Dispatchers.IO (вызывается из ImageLoader.execute).
  */
-internal suspend fun loadRequestValue(request: ImageRequest, loader: ImageLoader): LoadedValue =
+internal fun loadRequestValue(request: ImageRequest, loader: ImageLoader): LoadedValue =
     when (val data = request.data) {
         null -> throw IllegalArgumentException("data == null")
         is Int -> loadResource(data, request)

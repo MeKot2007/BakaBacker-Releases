@@ -11,9 +11,11 @@ import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 /**
  * Источник байтов по HTTP(S) — прямая ссылка стримингового сервиса (Яндекс Музыка, SoundCloud,
@@ -30,7 +32,8 @@ class HttpMediaInput(
     private val connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
     private val readTimeoutMs: Int = READ_TIMEOUT_MS
 ) : MediaInput {
-    private var body: InputStream? = null
+    @Volatile private var body: InputStream? = null
+    @Volatile private var connecting: CompletableFuture<HttpResponse<InputStream>>? = null
     private var position = 0L
     private var knownSize = -1L
 
@@ -39,12 +42,12 @@ class HttpMediaInput(
 
     /** Сервер отвечает на запрос диапазона кодом 206. */
     private var ranges = true
-    private var closed = false
+    @Volatile private var closed = false
 
     /** Длина источника; пока ни одного ответа не было, спрашивается у сервера (запрос с текущей позиции). */
     override val size: Long
         get() {
-            if (knownSize < 0 && !closed) runCatching { openAt(position) }
+            if (knownSize < 0 && body == null && !closed) runCatching { openAt(position) }
             return knownSize
         }
 
@@ -52,8 +55,10 @@ class HttpMediaInput(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (closed) throw IOException("Источник закрыт")
+        if (length == 0) return 0
         var attempt = 0
         while (true) {
+            if (closed) throw IOException("Источник закрыт")
             if (knownSize in 0..position) return 0
             try {
                 val current = body ?: openAt(position) ?: return 0
@@ -65,9 +70,10 @@ class HttpMediaInput(
                 }
                 // ответ дочитан; у потока без объявленной длины это конец данных
                 if (knownSize < 0) return 0
+                if (remaining != 0L) throw IOException("Сервер преждевременно завершил ответ")
                 closeResponse()
             } catch (e: IOException) {
-                if (e is ExpiredLinkException) throw e
+                if (closed || Thread.currentThread().isInterrupted || e is ExpiredLinkException) throw e
                 // обрыв связи или оборванный ответ: читаем дальше с текущей позиции, пока не исчерпаны попытки
                 closeResponse()
                 if (++attempt >= MAX_RETRIES) throw e
@@ -84,6 +90,7 @@ class HttpMediaInput(
             else -> return -1
         }
         if (target < 0 || (knownSize >= 0 && target > knownSize)) return -1
+        if (target == position) return position
         val ahead = target - position
         val current = body
         val withinResponse = current != null && ahead > 0 && (remaining < 0 || ahead <= remaining) &&
@@ -105,6 +112,7 @@ class HttpMediaInput(
 
     override fun close() {
         closed = true
+        connecting?.cancel(true)
         closeResponse()
     }
 
@@ -126,11 +134,22 @@ class HttpMediaInput(
         } catch (e: IllegalArgumentException) {
             throw IOException("Некорректный запрос к $url: ${e.message}", e)
         }
+        if (closed) throw IOException("Источник закрыт")
+        val pending = client(connectTimeoutMs).sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
+        connecting = pending
+        if (closed) pending.cancel(true)
         val response = try {
-            client(connectTimeoutMs).send(request, HttpResponse.BodyHandlers.ofInputStream())
+            pending.get()
+        } catch (e: CancellationException) {
+            throw InterruptedIOException("Запрос остановлен")
+        } catch (e: ExecutionException) {
+            throw (e.cause as? IOException) ?: IOException("Ошибка сетевого запроса", e.cause)
         } catch (e: InterruptedException) {
+            if (!pending.cancel(true)) pending.thenAccept { runCatching { it.body().close() } }
             Thread.currentThread().interrupt()
             throw InterruptedIOException("Ожидание ответа прервано")
+        } finally {
+            connecting = null
         }
         val code = response.statusCode()
         if (code != HTTP_PARTIAL && code !in 200..299) {
@@ -160,6 +179,10 @@ class HttpMediaInput(
             }
         }
         body = stream
+        if (closed) {
+            closeResponse()
+            throw IOException("Источник закрыт")
+        }
         return stream
     }
 
@@ -205,8 +228,10 @@ class HttpMediaInput(
         /** Клиенты по таймауту подключения: у клиента свой пул соединений и потоки, поэтому один на все источники. */
         val clients = ConcurrentHashMap<Int, HttpClient>()
 
-        /** Потоки, читающие тело ответа: вызывающий поток ждёт результат с таймаутом. */
-        val readers = Executors.newCachedThreadPool { runnable -> Thread(runnable, "baka-http-read").apply { isDaemon = true } }
+        /** Один таймер вместо переключения потока при каждом чтении FFmpeg. */
+        val timeouts = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "baka-http-timeout").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
 
         fun client(connectTimeoutMs: Int): HttpClient = clients.getOrPut(connectTimeoutMs) {
             HttpClient.newBuilder()
@@ -221,25 +246,22 @@ class HttpMediaInput(
 
     /**
      * Тело ответа с таймаутом чтения: HttpClient ограничивает только время до заголовков,
-     * а тело отдаёт без срока. Чтение идёт на отдельном потоке; не дождавшись ответа за
+     * а тело отдаёт без срока. Чтение идёт в потоке декодера. Если ответ не пришёл за
      * [timeoutMs], тело закрывается — соединение освобождается, а читатель получает ошибку.
      */
     private class TimedBody(private val stream: InputStream, private val timeoutMs: Long) : InputStream() {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
-            val pending = readers.submit<Int> { stream.read(buffer, offset, length) }
-            return try {
-                pending.get(timeoutMs, TimeUnit.MILLISECONDS)
-            } catch (e: TimeoutException) {
-                pending.cancel(false)
-                runCatching { stream.close() }
-                throw SocketTimeoutException("Сервер не отдаёт данные ${timeoutMs} мс")
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                runCatching { stream.close() }
-                throw InterruptedIOException("Ожидание данных прервано")
-            } catch (e: ExecutionException) {
-                throw (e.cause as? IOException) ?: IOException("Ошибка чтения потока", e.cause)
+            val done = AtomicBoolean()
+            val timeout = timeouts.schedule({
+                if (done.compareAndSet(false, true)) runCatching { stream.close() }
+            }, timeoutMs, TimeUnit.MILLISECONDS)
+            try {
+                return stream.read(buffer, offset, length)
+            } finally {
+                val timedOut = !done.compareAndSet(false, true)
+                timeout.cancel(false)
+                if (timedOut) throw SocketTimeoutException("Сервер не отдаёт данные ${timeoutMs} мс")
             }
         }
 

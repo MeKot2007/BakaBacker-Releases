@@ -29,7 +29,8 @@ import java.util.concurrent.TimeUnit
  */
 internal class FolderWatcher(
     private val roots: List<File>,
-    private val onChange: () -> Unit,
+    // null — потеря событий или изменение структуры дерева, нужен полный обход.
+    private val onChange: (Set<Path>?) -> Unit,
     private val debounceMs: Long = 1_500L
 ) : Closeable {
     private companion object {
@@ -45,6 +46,7 @@ internal class FolderWatcher(
     }
 
     private val watched = HashSet<Path>()
+    @Volatile
     private var warnings = 0
 
     @Volatile
@@ -64,7 +66,8 @@ internal class FolderWatcher(
     }
 
     /** true — наблюдение идёт; false — файловая система его не поддержала. */
-    val watching: Boolean get() = service != null
+    val watching: Boolean get() = service != null && !closed && warnings == 0 &&
+        roots.isNotEmpty() && synchronized(watched) { roots.all { it.toPath() in watched } }
 
     /** Число папок, зарегистрированных к этому моменту (диагностика и тесты). */
     val watchedCount: Int get() = synchronized(watched) { watched.size }
@@ -93,44 +96,76 @@ internal class FolderWatcher(
                     return FileVisitResult.CONTINUE
                 }
 
-                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult = FileVisitResult.CONTINUE
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                    warnings++
+                    return FileVisitResult.CONTINUE
+                }
             })
-        }.onFailure { Log.w(TAG, "Не удалось начать наблюдение за $root", it) }
+        }.onFailure {
+            warnings++
+            Log.w(TAG, "Не удалось начать наблюдение за $root", it)
+        }
     }
 
     private fun serve(service: WatchService) {
-        var dirty = false
-        var lastEventNanos = 0L
+        val paths = LinkedHashSet<Path>()
+        var rescan = false
+        var firstEvent = 0L
+        var lastEvent = 0L
         try {
             while (!closed) {
-                // после последнего события ждём паузу: копирование и сохранение файлов идут пачками
-                val key = if (dirty) service.poll(100L, TimeUnit.MILLISECONDS) else service.poll(60L, TimeUnit.SECONDS)
+                val dirty = rescan || paths.isNotEmpty()
+                val key = if (dirty) service.poll(100L, TimeUnit.MILLISECONDS) else service.take()
                 if (closed) break
-                if (key == null) {
-                    if (dirty && System.nanoTime() - lastEventNanos >= debounceMs * 1_000_000L) {
-                        dirty = false
-                        runCatching { onChange() }.onFailure { Log.w(TAG, "Библиотека не обновилась после изменения папок", it) }
-                    }
-                    continue
-                }
-                val directory = key.watchable() as? Path
-                for (event in key.pollEvents()) {
-                    when (val kind = event.kind()) {
-                        OVERFLOW -> dirty = true
-                        ENTRY_CREATE -> {
-                            dirty = true
-                            val child = directory?.resolve(event.context() as? Path ?: continue)
-                            if (child != null && Files.isDirectory(child)) registerTree(child)
+                val now = System.nanoTime()
+                if (key != null) {
+                    val directory = key.watchable() as? Path
+                    for (event in key.pollEvents()) {
+                        val relative = event.context() as? Path
+                        if (event.kind() == OVERFLOW || relative == null || directory == null) {
+                            rescan = true
+                            for (root in roots) registerTree(root.toPath())
+                            continue
                         }
-                        else -> if (kind == ENTRY_DELETE || kind == ENTRY_MODIFY) dirty = true
+                        val child = directory.resolve(relative)
+                        val name = child.fileName.toString()
+                        when {
+                            name == ".nomedia" -> rescan = true
+                            name.startsWith(".") -> continue
+                            event.kind() == ENTRY_CREATE && Files.isDirectory(child, java.nio.file.LinkOption.NOFOLLOW_LINKS) -> {
+                                registerTree(child)
+                                rescan = true
+                            }
+                            event.kind() == ENTRY_DELETE && synchronized(watched) { child in watched } -> rescan = true
+                            MusicLibrary.isAudioFile(name) -> if (!rescan) {
+                                paths.add(child.toAbsolutePath().normalize())
+                                if (paths.size >= 512) rescan = true
+                            }
+                            else -> continue
+                        }
+                        lastEvent = now
+                    }
+                    if (!key.reset()) {
+                        synchronized(watched) { watched.remove(directory) }
+                        rescan = true
                     }
                 }
-                if (!key.reset() && key.watchable() is Path) synchronized(watched) { watched.remove(key.watchable()) }
-                lastEventNanos = System.nanoTime()
+                if (!rescan && paths.isEmpty()) continue
+                if (!dirty) {
+                    firstEvent = now
+                    lastEvent = now
+                }
+                // Непрерывная запись в папку не должна откладывать обновление бесконечно.
+                if (now - lastEvent < debounceMs * 1_000_000L && now - firstEvent < 8_000_000_000L) continue
+                runCatching { onChange(if (rescan) null else paths.toSet()) }
+                    .onFailure { Log.w(TAG, "Библиотека не обновилась после изменения папок", it) }
+                paths.clear()
+                rescan = false
             }
         } catch (e: ClosedWatchServiceException) {
             // закрытие из другого потока
         } catch (e: Throwable) {
+            warnings++
             Log.w(TAG, "Наблюдение за папками остановлено", e)
         }
     }

@@ -43,6 +43,15 @@ class MessengerCache(private val cacheDir: File) {
         list.mapNotNull { item -> (item as? Map<*, *>)?.let(::mapToChat) }
     }.getOrDefault(emptyList())
 
+    /** После вытеснения диалога из памяти новое сообщение не должно затирать историю на диске. */
+    @Synchronized
+    fun saveIncoming(message: MessengerMessage): List<MessengerMessage> {
+        val merged = MessengerLogic.upsertMessage(loadMessages(message.chatId), message)
+        saveMessages(message.chatId, merged)
+        return merged.take(60)
+    }
+
+    @Synchronized
     fun saveMessages(chatId: Int, messagesNewestFirst: List<MessengerMessage>) {
         val capped = messagesNewestFirst.take(60)
         val root = mapOf(
@@ -53,6 +62,7 @@ class MessengerCache(private val cacheDir: File) {
         atomicWrite(messagesFile(chatId), MiniJson.encode(root))
     }
 
+    @Synchronized
     fun loadMessages(chatId: Int): List<MessengerMessage> = runCatching {
         val f = messagesFile(chatId)
         if (!f.exists()) return emptyList()

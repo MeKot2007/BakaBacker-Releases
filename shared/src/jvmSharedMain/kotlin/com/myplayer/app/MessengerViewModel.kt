@@ -189,18 +189,20 @@ object MessengerViewModel {
     }
 
     fun openChat(chatId: Int) {
-        _state.update { it.copy(activeChatId = chatId, activeChatMembers = emptyList(), errorBanner = null) }
+        _state.update { it.copy(activeChatId = chatId, activeChatMembers = emptyList(), errorBanner = null).trimInactiveChats(chatId) }
         appContext?.let { ctx ->
             val lastKnown = _state.value.chats.firstOrNull { it.id == chatId }?.lastMessageId ?: 0
             MessengerNotificationManager.clearChatNotification(ctx, chatId, lastKnown)
         }
         scope.launch {
             // Сначала мгновенно показываем кэшированные сообщения
-            if (_state.value.messagesByChat[chatId].isNullOrEmpty()) {
+            if (_state.value.messagesByChat[chatId].orEmpty().none { it.id > 0 }) {
                 val cached = withContext(Dispatchers.IO) { cache?.loadMessages(chatId).orEmpty() }
                 if (cached.isNotEmpty()) {
                     _state.update { st ->
-                        st.copy(messagesByChat = st.messagesByChat + (chatId to cached))
+                        val pending = st.messagesByChat[chatId].orEmpty()
+                        val merged = pending.fold(cached, MessengerLogic::upsertMessage)
+                        st.copy(messagesByChat = st.messagesByChat + (chatId to merged)).trimInactiveChats(chatId)
                     }
                 }
             }
@@ -210,7 +212,7 @@ object MessengerViewModel {
     }
 
     fun closeActiveChat() {
-        _state.update { it.copy(activeChatId = null, activeChatMembers = emptyList()) }
+        _state.update { it.copy(activeChatId = null, activeChatMembers = emptyList()).trimInactiveChats(it.activeChatId) }
     }
 
     fun loadMessages(chatId: Int, silent: Boolean = false) {
@@ -237,7 +239,7 @@ object MessengerViewModel {
                     st.copy(
                         messagesByChat = st.messagesByChat + (chatId to merged),
                         hasMoreByChat = st.hasMoreByChat + (chatId to hasMore)
-                    )
+                    ).trimInactiveChats(chatId)
                 }
                 scope.launch(Dispatchers.IO) { cache?.saveMessages(chatId, serverMsgs) }
                 val newestId = serverMsgs.firstOrNull { it.id > 0 }?.id ?: 0
@@ -276,10 +278,10 @@ object MessengerViewModel {
                         messagesByChat = cur.messagesByChat + (chatId to combined),
                         hasMoreByChat = cur.hasMoreByChat + (chatId to hasMore),
                         loadingMoreChatId = null
-                    )
+                    ).trimInactiveChats(chatId)
                 }
             } else {
-                _state.update { it.copy(loadingMoreChatId = null) }
+                _state.update { it.copy(loadingMoreChatId = null).trimInactiveChats(chatId) }
             }
         }
     }
@@ -1099,7 +1101,7 @@ object MessengerViewModel {
                             st.myUsername
                         ),
                         typingByChat = st.typingByChat + (msg.chatId to chatTyping)
-                    )
+                    ).trimInactiveChats(msg.chatId)
                 }
                 if (!chatKnown) {
                     refreshChats(silent = true)
@@ -1120,8 +1122,18 @@ object MessengerViewModel {
                         )
                     }
                 }
-                val toCache = _state.value.messagesByChat[msg.chatId].orEmpty()
-                scope.launch(Dispatchers.IO) { cache?.saveMessages(msg.chatId, toCache) }
+                val toCache = afterSt.messagesByChat[msg.chatId].orEmpty()
+                if (curSt.messagesByChat[msg.chatId].isNullOrEmpty()) {
+                    scope.launch {
+                        val cached = withContext(Dispatchers.IO) { cache?.saveIncoming(msg).orEmpty() }
+                        _state.update { st ->
+                            if (st.messagesByChat[msg.chatId] !== toCache || cached.size <= toCache.size) st
+                            else st.copy(messagesByChat = st.messagesByChat + (msg.chatId to cached))
+                        }
+                    }
+                } else {
+                    scope.launch(Dispatchers.IO) { cache?.saveMessages(msg.chatId, toCache) }
+                }
             }
 
             "msg_edited" -> {

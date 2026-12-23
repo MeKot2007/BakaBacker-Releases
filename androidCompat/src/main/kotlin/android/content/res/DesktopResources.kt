@@ -17,7 +17,6 @@ import com.myplayer.app.compat.AndroidCompatEnv
 import com.myplayer.app.shared.DesktopResourceTable
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
-import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
 import org.jetbrains.skia.Surface
@@ -78,14 +77,34 @@ internal object DesktopResources {
         return AssetFileDescriptor(pfd, 0, file.length())
     }
 
+    // Картинки встроены в JAR и неизменны. Все видимые строки с одной заглушкой
+    // делят её пиксели и одну текстуру. Вытеснение не закрывает растр у активного Painter.
+    private const val RASTER_BUDGET = 8L * 1024 * 1024
+    private val rasters = LinkedHashMap<Int, ImageBitmap>(16, 0.75f, true)
+    private var rasterBytes = 0L
+    private val ImageBitmap.pixelBytes get() = width.toLong() * height * 4
+
     /** Декодированный растр (PNG/JPG/WebP); null для xml и неизвестных ресурсов. */
     fun imageBitmap(id: Int): ImageBitmap? {
         val entry = entry(id) ?: return null
         if (entry.isXml) return null
+        synchronized(rasters) { rasters[id]?.let { return it } }
         val bytes = openBytes(id) ?: return null
-        return runCatching { Image.makeFromEncoded(bytes).toComposeImageBitmap() }
+        val decoded = runCatching { Image.makeFromEncoded(bytes).use { it.toComposeImageBitmap() } }
             .onFailure { Log.w("Resources", "Cannot decode drawable ${entry.name}", it) }
-            .getOrNull()
+            .getOrNull() ?: return null
+        if (decoded.pixelBytes > RASTER_BUDGET) return decoded
+        synchronized(rasters) {
+            rasters[id]?.let { return it }
+            rasters[id] = decoded
+            rasterBytes += decoded.pixelBytes
+            val oldest = rasters.values.iterator()
+            while (rasterBytes > RASTER_BUDGET) {
+                rasterBytes -= oldest.next().pixelBytes
+                oldest.remove()
+            }
+        }
+        return decoded
     }
 
     /** VectorDrawable → ImageVector; null, если ресурс — не вектор или его не удалось разобрать. */
@@ -121,29 +140,23 @@ internal object DesktopResources {
         val layerSize = (size * 108f / 72f).roundToInt()
         val inset = (layerSize - size) / 2
         val canvasSize = size + 2 * inset
-        val layer = Surface.makeRasterN32Premul(canvasSize, canvasSize) ?: return null
-        val bounds = Rect.makeXYWH(0f, 0f, canvasSize.toFloat(), canvasSize.toFloat())
-        if (background.type == "color") {
-            val paint = Paint()
-            paint.color = color(background.name) ?: run {
-                Log.w(TAG, "Adaptive icon ${entry.name}: color ${background.name} is not found")
-                return null
+        val bounds = Rect.makeWH(canvasSize.toFloat(), canvasSize.toFloat())
+        return Surface.makeRasterN32Premul(canvasSize, canvasSize)?.use { layer ->
+            if (background.type == "color") {
+                val bg = color(background.name) ?: return null
+                layer.canvas.clear(bg)
+            } else if (!drawLayer(layer.canvas, entry, background, bounds)) return null
+            if (!drawLayer(layer.canvas, entry, foreground, bounds)) return null
+            Surface.makeRasterN32Premul(size, size)?.use { visible ->
+                layer.makeImageSnapshot().use { source ->
+                    visible.canvas.drawImageRect(
+                        source, Rect.makeXYWH(inset.toFloat(), inset.toFloat(), size.toFloat(), size.toFloat()),
+                        Rect.makeWH(size.toFloat(), size.toFloat()), SamplingMode.MITCHELL, null, false
+                    )
+                }
+                visible.makeImageSnapshot().use { it.toComposeImageBitmap() }
             }
-            layer.canvas.drawRect(bounds, paint)
-        } else if (!drawLayer(layer.canvas, entry, background, bounds)) {
-            return null
         }
-        if (!drawLayer(layer.canvas, entry, foreground, bounds)) return null
-        val visible = Surface.makeRasterN32Premul(size, size) ?: return null
-        visible.canvas.drawImageRect(
-            layer.makeImageSnapshot(),
-            Rect.makeXYWH(inset.toFloat(), inset.toFloat(), size.toFloat(), size.toFloat()),
-            Rect.makeXYWH(0f, 0f, size.toFloat(), size.toFloat()),
-            SamplingMode.MITCHELL,
-            Paint(),
-            false
-        )
-        return visible.makeImageSnapshot().toComposeImageBitmap()
     }
 
     /** Ссылка на слой адаптивного значка: тип и имя ресурса из android:drawable. */
@@ -174,14 +187,12 @@ internal object DesktopResources {
             Log.w(TAG, "Adaptive icon ${owner.name}: cannot decode layer ${layer.type}/${layer.name}")
             return false
         }
-        canvas.drawImageRect(
-            image,
-            Rect.makeXYWH(0f, 0f, image.width.toFloat(), image.height.toFloat()),
-            dst,
-            SamplingMode.MITCHELL,
-            Paint(),
-            false
-        )
+        image.use {
+            canvas.drawImageRect(
+                it, Rect.makeWH(it.width.toFloat(), it.height.toFloat()),
+                dst, SamplingMode.MITCHELL, null, false
+            )
+        }
         return true
     }
 
@@ -203,7 +214,7 @@ internal object DesktopResources {
 
     /** Значок приложения в PNG — для трея, уведомлений ОС и ярлыков. */
     fun iconPng(resourceId: Int): ByteArray? = iconBitmap(resourceId)?.let { bitmap ->
-        Image.makeFromBitmap(bitmap.asSkiaBitmap()).encodeToData(EncodedImageFormat.PNG)?.bytes
+        Image.makeFromBitmap(bitmap.asSkiaBitmap()).use { it.encodeToData(EncodedImageFormat.PNG)?.use { data -> data.bytes } }
     }
 
     /** Растр значка не крупнее [WINDOW_ICON_SIZE]: адаптивный значок по слоям либо обычная картинка. */
@@ -214,16 +225,15 @@ internal object DesktopResources {
             val scale = WINDOW_ICON_SIZE.toFloat() / largest
             val width = (source.width * scale).roundToInt().coerceAtLeast(1)
             val height = (source.height * scale).roundToInt().coerceAtLeast(1)
-            val surface = Surface.makeRasterN32Premul(width, height) ?: return null
-            surface.canvas.drawImageRect(
-                Image.makeFromBitmap(source.asSkiaBitmap()),
-                Rect.makeXYWH(0f, 0f, source.width.toFloat(), source.height.toFloat()),
-                Rect.makeXYWH(0f, 0f, width.toFloat(), height.toFloat()),
-                SamplingMode.MITCHELL,
-                Paint(),
-                false
-            )
-            surface.makeImageSnapshot().toComposeImageBitmap()
+            Surface.makeRasterN32Premul(width, height)?.use { surface ->
+                Image.makeFromBitmap(source.asSkiaBitmap()).use { image ->
+                    surface.canvas.drawImageRect(
+                        image, Rect.makeWH(source.width.toFloat(), source.height.toFloat()),
+                        Rect.makeWH(width.toFloat(), height.toFloat()), SamplingMode.MITCHELL, null, false
+                    )
+                }
+                surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+            }
         }
         bitmap
     }.onFailure { Log.w(TAG, "Cannot make window icon from resource #${Integer.toHexString(resourceId)}", it) }

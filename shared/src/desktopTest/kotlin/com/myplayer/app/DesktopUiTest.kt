@@ -26,6 +26,10 @@ import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -512,6 +516,57 @@ class DesktopUiTest {
     }
 
     @Test
+    fun `novel loads a sprite and restores its place after leaving the arcade`() {
+        prepareLibrary()
+        context().getSharedPreferences("baka_vn_state_v1", Context.MODE_PRIVATE).edit().clear().commit()
+        VnSaveStore.setFastText(context(), true)
+        launch {
+            waitForText("Трек 1")
+            repeat(2) { visit ->
+                onNodeWithContentDescription("Открыть меню игр и чата").performClick()
+                click("Игры")
+                waitForText("Одиночные")
+                click("Визуальная новелла")
+                if (visit == 0) click("За перегородкой")
+                waitForText("убери эту обложку")
+                waitUntil(timeoutMillis = 15_000) {
+                    onAllNodesWithContentDescription("Касане Тето").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertTrue(com.myplayer.app.system.DesktopPerformance.state.value.playingGame)
+                onNodeWithContentDescription("Выйти").performClick()
+                waitForGone("убери эту обложку")
+                waitUntil(timeoutMillis = 15_000) {
+                    !com.myplayer.app.system.DesktopPerformance.state.value.playingGame
+                }
+                waitForText("Трек 1")
+            }
+        }
+        assertTrue(VnSaveStore.load(context()) != null)
+    }
+
+    @Test
+    fun `performance mode switches from settings and survives reload`() {
+        prepareLibrary()
+        launch {
+            val performance = com.myplayer.app.system.DesktopPerformance
+            val context = context()
+            try {
+                waitForText("Производительность").performScrollTo().performClick()
+                clickRow("Игровой")
+                waitForText("Режим «Игровой»")
+                performance.load(context, visible = true)
+                assertFalse(performance.state.value.canAnalyze)
+                click("Производительность")
+                clickRow("Экономный")
+                waitForText("Режим «Экономный»")
+                assertTrue(performance.state.value.canAnalyze)
+            } finally {
+                performance.select(context, com.myplayer.app.system.PerformanceMode.NORMAL)
+            }
+        }
+    }
+
+    @Test
     fun `five wheel notches at the bottom of the solo list reveal the secret boss`() {
         prepareLibrary()
         launch {
@@ -912,6 +967,36 @@ class DesktopUiTest {
             waitForIdle()
             onNodeWithText("40%").assertIsDisplayed()
             waitUntil(timeoutMillis = 5_000) { DesktopShell.volumeHudState.value == null }
+        }
+    }
+
+    @Test
+    fun `ctrl and shift select visible rows without starting playback`() {
+        prepareLibrary()
+        launch {
+            waitForText("Трек 1")
+            val streams = SilentAudio.streams
+            fun position(title: String) = onAllNodesWithText(title, substring = true, useUnmergedTree = true)
+                .onLast().fetchSemanticsNode().boundsInRoot.center
+            fun select(title: String, shift: Boolean = false) {
+                val point = position(title)
+                val modifiers = PointerKeyboardModifiers(isCtrlPressed = !shift, isShiftPressed = shift)
+                scene.sendPointerEvent(PointerEventType.Press, point, button = PointerButton.Primary,
+                    buttons = PointerButtons(isPrimaryPressed = true), keyboardModifiers = modifiers)
+                scene.sendPointerEvent(PointerEventType.Release, point, button = PointerButton.Primary,
+                    buttons = PointerButtons(), keyboardModifiers = modifiers)
+                waitForIdle()
+            }
+            val rows = trackTitles.sortedBy { position(it).y }
+            select(rows.first())
+            waitForText("Выбрано: 1")
+            select(rows.last(), shift = true)
+            waitForText("Выбрано: 3")
+            select(rows[1])
+            waitForText("Выбрано: 2")
+            goBack()
+            waitForGone("Выбрано:")
+            assertEquals(streams, SilentAudio.streams)
         }
     }
 

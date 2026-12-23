@@ -24,13 +24,13 @@ internal fun decodeImageBytes(bytes: ByteArray, size: Size, scale: Scale): Decod
     } catch (t: Throwable) {
         throw IOException("Не удалось декодировать изображение (${bytes.size} байт)", t)
     }
-    val sourceWidth = image.width
-    val sourceHeight = image.height
-    val target = computeTargetSize(sourceWidth, sourceHeight, size, scale)
-    return if (target.first == sourceWidth && target.second == sourceHeight) {
-        DecodedImage(image.toComposeImageBitmap(), false)
-    } else {
-        DecodedImage(drawDownsampled(image, target.first, target.second), true)
+    return image.use {
+        val target = computeTargetSize(image.width, image.height, size, scale)
+        if (target.first == image.width && target.second == image.height) {
+            DecodedImage(image.toComposeImageBitmap(), false)
+        } else {
+            DecodedImage(drawDownsampled(image, target.first, target.second), true)
+        }
     }
 }
 
@@ -66,19 +66,22 @@ internal fun computeTargetSize(
 
 /** Рисует изображение в поверхность целевого размера с качественной выборкой. */
 private fun drawDownsampled(image: Image, targetWidth: Int, targetHeight: Int): ImageBitmap {
-    val surface = Surface.makeRasterN32Premul(targetWidth, targetHeight)
-    val sampling = if (targetWidth * 2 <= image.width || targetHeight * 2 <= image.height) {
-        SamplingMode.MITCHELL
-    } else {
-        SamplingMode.LINEAR
+    return Surface.makeRasterN32Premul(targetWidth, targetHeight).use { surface ->
+        val sampling = if (targetWidth * 2 <= image.width || targetHeight * 2 <= image.height) {
+            SamplingMode.MITCHELL
+        } else {
+            SamplingMode.LINEAR
+        }
+        Paint().use { paint ->
+            surface.canvas.drawImageRect(
+                image,
+                Rect.makeXYWH(0f, 0f, image.width.toFloat(), image.height.toFloat()),
+                Rect.makeXYWH(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat()),
+                sampling,
+                paint,
+                false
+            )
+        }
+        surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
     }
-    surface.canvas.drawImageRect(
-        image,
-        Rect.makeXYWH(0f, 0f, image.width.toFloat(), image.height.toFloat()),
-        Rect.makeXYWH(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat()),
-        sampling,
-        Paint(),
-        false
-    )
-    return surface.makeImageSnapshot().toComposeImageBitmap()
 }

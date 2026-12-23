@@ -17,16 +17,23 @@ interface ImageLoaderFactory {
  * Загрузчик-синглтон приложения (аналог свойства Context.imageLoader из Coil 2):
  * создаётся при первом обращении и переиспользуется всеми контекстами.
  * Если контекст приложения реализует [ImageLoaderFactory], загрузчик строится им,
- * иначе — со стандартными настройками (память 192 МБ, диск в cacheDir/coil_disk_cache).
+ * иначе — со стандартными настройками (память до 64 МиБ, диск в cacheDir/coil_disk_cache).
  */
 val Context.imageLoader: ImageLoader
     get() = ImageLoaderHolder.obtain(this)
+
+/** При сворачивании не создаём загрузчик, если им ещё не пользовались. */
+fun trimDesktopImages(bytes: Long) = ImageLoaderHolder.trim(bytes)
 
 /** Хранилище синглтона загрузчика. */
 internal object ImageLoaderHolder {
 
     @Volatile
     private var singleton: ImageLoader? = null
+
+    fun trim(bytes: Long) {
+        singleton?.memoryCache?.trimToSize(bytes)
+    }
 
     fun obtain(context: Context): ImageLoader = singleton ?: synchronized(this) {
         singleton ?: create(context).also { singleton = it }

@@ -24,6 +24,8 @@ import com.myplayer.app.system.DesktopAutostart
 import com.myplayer.app.system.DesktopIdentity
 import com.myplayer.app.system.DesktopScrollbar
 import com.myplayer.app.system.HotkeySettingsEntry
+import com.myplayer.app.system.DesktopPerformance
+import com.myplayer.app.system.PerformanceSettingsEntry
 import com.myplayer.app.system.DesktopOnboardingStep
 import com.myplayer.app.system.MusicFoldersEntry
 import com.myplayer.app.system.DesktopShell
@@ -82,6 +84,7 @@ internal class DesktopPlatformBridge(
     override fun createInProcessPlayer(context: Context): PlayerTransport = previewTransport()
 
     override fun queryLocalAudioTracks(context: Context): List<AudioTrack> = library.tracks()
+    override fun refreshLocalAudioTracks(context: Context): List<AudioTrack> = library.tracks(forceRescan = true)
 
     /** Файлы и папки извне читаются декодером (теги, длительность), сетевые адреса идут как есть. */
     override fun externalTracks(context: Context, uris: List<Uri>): List<AudioTrack> =
@@ -89,6 +92,9 @@ internal class DesktopPlatformBridge(
 
     /** Правая кнопка мыши — как долгое нажатие. */
     override fun rightClickModifier(onLongClick: (() -> Unit)?): Modifier = Modifier.rightClickAsLongClick(onLongClick)
+
+    override fun modifiedTrackClick(toggle: () -> Unit, extend: () -> Unit): Modifier =
+        Modifier.selectWithModifiers(toggle, extend)
 
     /** Единая полоса прокрутки у правого края области. */
     @Composable
@@ -116,7 +122,12 @@ internal class DesktopPlatformBridge(
     override fun extraSettings() {
         MusicFoldersEntry()
         HotkeySettingsEntry()
+        PerformanceSettingsEntry()
     }
+
+    override fun onArcadeChanged(open: Boolean) = DesktopPerformance.arcade(open)
+    override fun onPlayerVisible(visible: Boolean) = DesktopPerformance.window(visible)
+    override suspend fun awaitAnalysisSlot() = DesktopPerformance.awaitAnalysisSlot()
 
     override val hasSetupOnboarding: Boolean get() = true
 
@@ -202,6 +213,7 @@ fun startDesktopPlatform(appName: String = "BakaBacker", dataDir: File? = null, 
     }
     // запуск по автозапуску или от таймера systemd: главное окно скрыто, работает трей и будильник
     if (args.contains("--tray") || args.contains("--alarm")) AndroidCompatEnv.startHidden = true
+    DesktopPerformance.load(context, visible = !AndroidCompatEnv.startHidden)
     AppPlatform.bridge = createDesktopPlatformBridge(context)
     AppHiFiEngine.current = HiFiAudioEngine
     installDesktopAudio()

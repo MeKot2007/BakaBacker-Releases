@@ -52,6 +52,7 @@ internal class Deck(
 
         private const val TAG = "Deck"
         private const val CHUNK_FRAMES = 4096
+        private const val IDLE_DECODER_MS = 10_000L
 
         /** Потолок памяти под буфер одной деки. */
         private const val MAX_RING_BYTES = 96L * 1024L * 1024L
@@ -60,9 +61,19 @@ internal class Deck(
 
         /** Ёмкость буфера: запас вперёд плюс back-buffer, но не больше потолка памяти. */
         fun capacityFramesFor(sampleRate: Int, channels: Int, request: DeckRequest): Int {
-            val wanted = (request.forwardMs + request.backBufferMs).toLong() * sampleRate / 1000L
+            val wanted = (request.forwardMs.toLong() + request.backBufferMs) * sampleRate / 1000L
             val limit = MAX_RING_BYTES / (channels.coerceAtLeast(1) * 8L)
-            return minOf(wanted, limit).toInt().coerceAtLeast(1024)
+            // До первого голоса дека должна суметь записать стартовый порог и целый блок.
+            val start = request.startBufferMs.toLong() * sampleRate / 1000L
+            return minOf(maxOf(wanted, start + CHUNK_FRAMES), limit).toInt().coerceAtLeast(1)
+        }
+
+        /** При срабатывании потолка (многоканальный Hi-Res) оставляем место для новых кадров.
+         * Иначе полный back-buffer не даст продолжить чтение даже после старта микшера. */
+        fun historyFrames(rate: Int, capacity: Int, request: DeckRequest): Long {
+            val forward = maxOf(request.startBufferMs, request.forwardMs).toLong() * rate / 1000L
+            val wanted = request.backBufferMs.toLong() * rate / 1000L
+            return minOf(wanted, (capacity - maxOf(forward, CHUNK_FRAMES.toLong())).coerceAtLeast(0L))
         }
     }
 
@@ -79,11 +90,6 @@ internal class Deck(
     /** Источник открытого декодера (поток деки открывает и закрывает его, другие — только читают ссылку). */
     @Volatile
     private var active: Opened? = null
-
-    private val thread = Thread(this::loop, name).apply {
-        isDaemon = true
-        start()
-    }
 
     val ring = PcmRing()
 
@@ -139,6 +145,12 @@ internal class Deck(
     private var bytes = ByteArray(0)
     private var doubles = DoubleArray(0)
 
+    // Поток сразу читает voices и ring. Запускаем только после инициализации полей.
+    private val thread = Thread(this::loop, name).apply {
+        isDaemon = true
+        start()
+    }
+
     val sampleRate: Int get() = info?.sampleRate ?: 0
     val channels: Int get() = info?.channels ?: 0
 
@@ -173,7 +185,7 @@ internal class Deck(
         return number
     }
 
-    /** Отменяет текущую работу; буфер, открытый декодер и его источник остаются до следующего запроса. */
+    /** Отменяет работу. Декодер остаётся для быстрой перемотки, страницы PCM возвращаются при простое. */
     fun cancel() {
         synchronized(lock) {
             pending = null
@@ -215,6 +227,10 @@ internal class Deck(
         lastReaderFrame = voice.readFrame
     }
 
+    fun cancelIfUnused() {
+        if (voices.isEmpty()) cancel()
+    }
+
     /** Самый отстающий читатель: перед ним держится back-buffer. */
     private fun readerFrame(): Long {
         var result = Long.MAX_VALUE
@@ -242,28 +258,46 @@ internal class Deck(
             while (true) {
                 var work: DeckRequest? = null
                 synchronized(lock) {
-                    while (pending == null && !closed && !releaseRequested) lock.wait(1_000)
+                    while (pending == null && !closed && !releaseRequested) {
+                        if (request == null && voices.isEmpty()) {
+                            if (ring.capacityFrames != 0) ring.release()
+                            if (currentDecoder != null) {
+                                // Быстрая перемотка повторно использует декодер. После простоя
+                                // отпускаем файловый дескриптор, сетевой ответ и ресурсы FFmpeg.
+                                lock.wait(IDLE_DECODER_MS)
+                                if (pending == null && request == null) releaseRequested = true
+                                continue
+                            }
+                        }
+                        lock.wait()
+                    }
                     if (closed) return
                     if (releaseRequested) {
                         releaseRequested = false
-                        closeDecoder()
-                        continue
+                    } else {
+                        work = pending
+                        pending = null
                     }
-                    work = pending
-                    pending = null
                 }
-                val request = work ?: continue
+                val request = work
+                if (request == null) {
+                    closeDecoder()
+                    continue
+                }
                 try {
                     serve(request)
                 } catch (e: Throwable) {
-                    if (request.generation == generation && !closed) {
-                        error = e
-                        status = STATUS_FAILED
-                        Log.w(TAG, "$name: не удалось воспроизвести источник", e)
+                    synchronized(lock) {
+                        if (isCurrent(request)) {
+                            error = e
+                            status = STATUS_FAILED
+                            Log.w(TAG, "$name: не удалось воспроизвести источник", e)
+                        }
                     }
                 }
             }
         } finally {
+            ring.release()
             closeDecoder()
         }
     }
@@ -279,11 +313,14 @@ internal class Deck(
     private fun isCurrent(request: DeckRequest): Boolean =
         request.generation == generation && !closed
 
-    private fun pause(ms: Long) {
-        try {
-            Thread.sleep(ms)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
+    private fun waitForReader(request: DeckRequest, ms: Long) = synchronized(lock) {
+        if (isCurrent(request)) lock.wait(ms)
+    }
+
+    private fun publishReady(request: DeckRequest, atEnd: Boolean = false) = synchronized(lock) {
+        if (isCurrent(request)) {
+            if (atEnd) endOfInput = true
+            status = STATUS_READY
         }
     }
 
@@ -332,14 +369,15 @@ internal class Deck(
         val first = decoder.decodeInto(bytes, 0, CHUNK_FRAMES)
         if (!isCurrent(request)) return
 
-        info = decoder.info
-        format = decoder.format
-        ring.configure(decoder.channels, capacityFramesFor(decoder.sampleRate, decoder.channels, request))
-        // координата 0 — первый декодированный кадр (при перемотке он может быть чуть раньше цели)
-        originUs = if (first > 0) decoder.chunkStartUs else request.startUs
-        ring.reset(0)
-        lastReaderFrame = 0L
-        status = STATUS_BUFFERING
+        synchronized(lock) {
+            if (!isCurrent(request)) return
+            info = decoder.info
+            format = decoder.format
+            ring.configure(decoder.channels, capacityFramesFor(decoder.sampleRate, decoder.channels, request))
+            originUs = if (first > 0) decoder.chunkStartUs else request.startUs
+            lastReaderFrame = 0L
+            status = STATUS_BUFFERING
+        }
         if (first > 0) writeDecoded(decoder, first, request)
         decodeLoop(decoder, request)
     }
@@ -350,22 +388,22 @@ internal class Deck(
     /** Наполняет буфер, пока запрос актуален: пока впереди не хватит запаса или источник не кончится. */
     private fun decodeLoop(decoder: FfmpegDecoder, request: DeckRequest) {
         val rate = decoder.sampleRate.toLong()
-        val forwardFrames = request.forwardMs.toLong() * rate / 1000L
-        val backFrames = request.backBufferMs.toLong() * rate / 1000L
+        val forwardFrames = (maxOf(request.startBufferMs, request.forwardMs).toLong() * rate / 1000L)
+            .coerceIn(1L, ring.capacityFrames.toLong())
+        val backFrames = historyFrames(decoder.sampleRate, ring.capacityFrames, request)
+        val waitMs = (request.forwardMs / 20L).coerceIn(2L, 40L)
         val startFrames = request.startBufferMs.toLong() * rate / 1000L
         while (true) {
             if (!isCurrent(request)) return
             val reader = readerFrame()
             if (decoder.endOfInput) {
                 // источник дочитан: дальше буфер только расходуется
-                endOfInput = true
-                status = STATUS_READY
-                pause(10)
-                continue
+                publishReady(request, atEnd = true)
+                return // следующие load/cancel разбудят поток через lock
             }
             if (ring.endFrame - reader >= forwardFrames) {
-                status = STATUS_READY
-                pause(5)
+                if (status != STATUS_READY) publishReady(request)
+                waitForReader(request, waitMs)
                 continue
             }
             ring.discardBefore(reader - backFrames)
@@ -375,7 +413,7 @@ internal class Deck(
             if (status == STATUS_BUFFERING &&
                 (ring.endFrame - reader >= startFrames || decoder.endOfInput)
             ) {
-                status = STATUS_READY
+                publishReady(request)
             }
         }
     }
@@ -384,14 +422,14 @@ internal class Deck(
     private fun writeDecoded(decoder: FfmpegDecoder, frames: Int, request: DeckRequest) {
         val channels = decoder.channels
         convertToDoubles(decoder.format, channels, frames)
-        val backFrames = request.backBufferMs.toLong() * decoder.sampleRate / 1000L
+        val backFrames = historyFrames(decoder.sampleRate, ring.capacityFrames, request)
         var written = 0
         while (written < frames) {
             if (!isCurrent(request)) return
             ring.discardBefore(readerFrame() - backFrames)
             val count = ring.write(doubles, written * channels, frames - written)
             written += count
-            if (count == 0) pause(2) // буфер полон: читатель стоит на паузе
+            if (count == 0) waitForReader(request, 5) // буфер полон: читатель стоит на паузе
         }
     }
 

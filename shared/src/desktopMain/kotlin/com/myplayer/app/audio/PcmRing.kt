@@ -11,7 +11,16 @@ package com.myplayer.app.audio
  * перемотка назад в его пределах не требовала декодирования.
  */
 internal class PcmRing {
-    private var samples = DoubleArray(0)
+    // Страницы по 256 КиБ появляются только при записи. Микшер память не выделяет.
+    private companion object {
+        const val PAGE_SAMPLES = 32 * 1024
+    }
+
+    private var pages = emptyArray<DoubleArray?>()
+    private var sampleCount = 0
+
+    @Synchronized
+    fun allocatedBytes(): Long = pages.sumOf { (it?.size ?: 0) * 8L }
 
     @Volatile
     var channels: Int = 2
@@ -31,13 +40,28 @@ internal class PcmRing {
     var endFrame: Long = 0L
         private set
 
-    /** Выделяет память под [frames] кадров (только увеличивает) и задаёт число каналов. */
+    /** Новая загрузка деки. Уменьшаем большой резерв после Hi-Res, оставляем запас
+     * при небольшом изменении частоты (44,1 ↔ 48 кГц). */
     @Synchronized
     fun configure(channels: Int, frames: Int) {
-        this.channels = channels.coerceAtLeast(1)
-        val wanted = this.channels * frames.coerceAtLeast(1)
-        if (wanted > samples.size) samples = DoubleArray(wanted)
-        capacityFrames = samples.size / this.channels
+        val count = channels.coerceAtLeast(1)
+        val wanted = Math.multiplyExact(count, frames.coerceAtLeast(1))
+        if (wanted > sampleCount || (sampleCount >= PAGE_SAMPLES && wanted <= sampleCount / 4 * 3)) {
+            sampleCount = wanted
+            pages = arrayOfNulls((wanted - 1) / PAGE_SAMPLES + 1)
+        }
+        this.channels = count
+        capacityFrames = sampleCount / count
+        reset(0)
+    }
+
+    /** Вызывается после остановки декодирования, когда с деки сняты все голоса. */
+    @Synchronized
+    fun release() {
+        pages = emptyArray()
+        sampleCount = 0
+        capacityFrames = 0
+        reset(0)
     }
 
     /** Очищает буфер; координата [startFrame] становится началом данных. */
@@ -68,11 +92,21 @@ internal class PcmRing {
     fun write(src: DoubleArray, srcOffset: Int, frames: Int): Int {
         val count = minOf(frames, capacityFrames - (endFrame - startFrame).toInt())
         if (count <= 0) return 0
-        var position = (endFrame % capacityFrames).toInt()
-        val first = minOf(count, capacityFrames - position)
-        System.arraycopy(src, srcOffset, samples, position * channels, first * channels)
-        if (first < count) {
-            System.arraycopy(src, srcOffset + first * channels, samples, 0, (count - first) * channels)
+        var position = (endFrame % capacityFrames).toInt() * channels
+        val limit = capacityFrames * channels
+        var offset = srcOffset
+        var remaining = count * channels
+        while (remaining > 0) {
+            val index = position / PAGE_SAMPLES
+            val start = position % PAGE_SAMPLES
+            val page = pages[index] ?: DoubleArray(minOf(PAGE_SAMPLES, sampleCount - index * PAGE_SAMPLES))
+                .also { pages[index] = it }
+            val length = minOf(remaining, page.size - start, limit - position)
+            System.arraycopy(src, offset, page, start, length)
+            remaining -= length
+            offset += length
+            position += length
+            if (position == limit) position = 0
         }
         endFrame += count
         return count
@@ -95,31 +129,23 @@ internal class PcmRing {
         val from = if (frame < startFrame) startFrame else frame
         val count = (minOf(frames.toLong(), endFrame - from)).toInt()
         if (count <= 0) return 0
-        var position = (from % capacityFrames).toInt()
-        val first = minOf(count, capacityFrames - position)
-        if (add) {
-            var i = destinationOffset
-            var j = position * channels
-            val limit = j + first * channels
-            while (j < limit) {
-                destination[i] += samples[j]
-                i++
-                j++
+        var position = (from % capacityFrames).toInt() * channels
+        val limit = capacityFrames * channels
+        var offset = destinationOffset
+        var remaining = count * channels
+        while (remaining > 0) {
+            val page = checkNotNull(pages[position / PAGE_SAMPLES])
+            val start = position % PAGE_SAMPLES
+            val length = minOf(remaining, page.size - start, limit - position)
+            if (add) {
+                for (i in 0 until length) destination[offset + i] += page[start + i]
+            } else {
+                System.arraycopy(page, start, destination, offset, length)
             }
-            if (first < count) {
-                j = 0
-                val tailLimit = (count - first) * channels
-                while (j < tailLimit) {
-                    destination[i] += samples[j]
-                    i++
-                    j++
-                }
-            }
-        } else {
-            System.arraycopy(samples, position * channels, destination, destinationOffset, first * channels)
-            if (first < count) {
-                System.arraycopy(samples, 0, destination, destinationOffset + first * channels, (count - first) * channels)
-            }
+            remaining -= length
+            offset += length
+            position += length
+            if (position == limit) position = 0
         }
         return count
     }

@@ -21,6 +21,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.assertSame
 
 /** Библиотека папок: теги, устойчивые идентификаторы, кэш, обложки и наблюдение за папками. */
 class MusicLibraryTest {
@@ -190,6 +191,49 @@ class MusicLibraryTest {
         // файл и правда изменился (другой размер): перечитан и отброшен как битый
         file.appendBytes(byteArrayOf(0, 0))
         assertTrue(second.tracks().isEmpty())
+    }
+
+    @Test
+    fun `watched snapshots share rows and manual refresh forces discovery`() {
+        val file = write(File(music, "a.wav"), taggedWav("A", "A", "A"))
+        val library = library(music)
+        library.startWatching()
+        val before = library.tracks()
+        assertSame(before, library.tracks())
+        assertSame(library.mediaRows(), library.mediaRows())
+        write(File(music, "b.wav"), taggedWav("B", "B", "B"))
+        val after = library.tracks(forceRescan = true)
+        assertEquals(2, after.size)
+        assertSame(before.single(), after.first { it.filePath == file.absolutePath })
+        assertEquals(2, library.mediaRows().size)
+        library.stopWatching()
+        assertTrue(delete(file))
+        assertEquals("B", library.tracks().single().title)
+    }
+
+    @Test
+    fun `watch updates only changed entries and respects nomedia`() {
+        val first = write(File(music, "stable.wav"), taggedWav("A", "A", "A"))
+        val file = write(File(music, "disc/b.wav"), taggedWav("B", "B", "B"))
+        val library = library(music)
+        library.startWatching()
+        val stable = library.tracks().single { it.filePath == first.absolutePath }
+        val events = java.util.concurrent.LinkedBlockingQueue<Unit>()
+        library.addListener { events.offer(Unit) }
+        fun awaitChange() = assertTrue(events.poll(12, TimeUnit.SECONDS) != null)
+        write(file, taggedWav("New title", "B", "B"))
+        awaitChange()
+        assertSame(stable, library.tracks().single { it.filePath == first.absolutePath })
+        assertTrue(library.mediaRows().any { it.title == "New title" })
+        val marker = write(File(file.parentFile, ".nomedia"), byteArrayOf())
+        awaitChange()
+        assertEquals(listOf(stable), library.tracks())
+        assertTrue(delete(marker))
+        awaitChange()
+        assertEquals(2, library.tracks().size)
+        assertTrue(delete(file))
+        awaitChange()
+        assertEquals(listOf(stable), library.tracks())
     }
 
     @Test

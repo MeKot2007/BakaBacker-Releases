@@ -11,7 +11,6 @@ import com.myplayer.app.audio.FileMediaInput
 import com.myplayer.app.audio.FfmpegProbe
 import com.myplayer.app.compat.AndroidCompatEnv
 import com.myplayer.app.compat.MediaAudioRow
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
@@ -45,7 +44,8 @@ internal object StableIds {
  */
 internal class MusicLibrary(
     private val context: Context,
-    prefsName: String = PREFS
+    prefsName: String = PREFS,
+    private val onFilesChanged: () -> Unit = {}
 ) : Closeable {
     companion object {
         private const val TAG = "MusicLibrary"
@@ -86,7 +86,10 @@ internal class MusicLibrary(
         val bitRate: Long,
         val picture: Boolean,
         val broken: Boolean
-    )
+    ) {
+        // Один и тот же файл может пережить много изменений соседних треков.
+        var info: TrackInfo? = null
+    }
 
     private class TrackInfo(val track: AudioTrack, val albumId: Long, val picture: Boolean)
 
@@ -97,11 +100,12 @@ internal class MusicLibrary(
     private val cacheFile = File(context.filesDir, CACHE_NAME)
 
     private var entries = HashMap<String, Entry>()
-    private var index = emptyList<TrackInfo>()
-    private var rows = emptyList<MediaAudioRow>()
+    private var tracksSnapshot: List<AudioTrack>? = null
+    private var rowsSnapshot: List<MediaAudioRow>? = null
     private var artSource = emptyMap<Long, String>()
     private var cacheLoaded = false
-    private var watcher: FolderWatcher? = null
+    @Volatile private var watcher: FolderWatcher? = null
+    @Volatile private var watchGeneration = 0L
     private var watchingRequested = false
 
     /** Альбомы, у которых обложку не удалось извлечь, чтобы не перечитывать файл на каждый запрос. */
@@ -119,6 +123,7 @@ internal class MusicLibrary(
     fun setFolders(paths: List<String>) {
         val normalized = paths.map { File(it).absoluteFile.normalize().absolutePath }.distinct()
         prefs.edit().putString(KEY_FOLDERS, normalized.joinToString("\n")).apply()
+        synchronized(lock) { tracksSnapshot = null }
         if (watchingRequested) restartWatcher()
         notifyChanged()
     }
@@ -126,22 +131,18 @@ internal class MusicLibrary(
     // ==================== Библиотека ====================
 
     /** Треки всех папок, начиная с недавних (как запрос MediaStore на Android). */
-    fun tracks(): List<AudioTrack> = snapshot().map { it.track }
-
-    /** Строки для «медиастора»: общий код (выбор трека будильника) видит те же файлы. */
-    fun mediaRows(): List<MediaAudioRow> {
-        snapshot()
-        return synchronized(lock) { rows }
+    fun tracks(forceRescan: Boolean = false): List<AudioTrack> = synchronized(lock) {
+        if (forceRescan || tracksSnapshot == null || watcher?.watching != true) rescanLocked()
+        checkNotNull(tracksSnapshot)
     }
 
-    /**
-     * Снимок библиотеки. При каждом обращении папки обходятся заново — это дешёвые обращения
-     * к файловой системе, поэтому и обновление вручную, и первый запуск видят все изменения;
-     * сами файлы читаются только при изменении размера или даты.
-     */
-    private fun snapshot(): List<TrackInfo> = synchronized(lock) {
-        rescanLocked()
-        index
+    /** Строки нужны только при обращении через MediaStore (например, из будильника). */
+    fun mediaRows(): List<MediaAudioRow> = synchronized(lock) {
+        val tracks = tracks()
+        rowsSnapshot ?: java.util.Collections.unmodifiableList(tracks.map {
+            MediaAudioRow(it.id, it.title, it.artist, ContentUris.parseId(it.albumArtUri),
+                it.filePath.orEmpty(), it.durationMs, it.album, it.dateAdded)
+        }).also { rowsSnapshot = it }
     }
 
     fun addListener(listener: () -> Unit) {
@@ -192,6 +193,7 @@ internal class MusicLibrary(
 
     fun stopWatching() {
         watchingRequested = false
+        watchGeneration++
         watcher?.close()
         watcher = null
     }
@@ -201,25 +203,71 @@ internal class MusicLibrary(
     // ==================== Сканрование ====================
 
     private fun restartWatcher() {
+        val generation = ++watchGeneration
         watcher?.close()
         watcher = null
-        val roots = folders().filter { it.isDirectory }
-        watcher = FolderWatcher(roots, onChange = {
-            val changed = synchronized(lock) { rescanLocked() }
+        val roots = folders()
+        watcher = FolderWatcher(roots, onChange = { paths ->
+            val changed = synchronized(lock) {
+                if (watchGeneration != generation) return@synchronized false
+                if (paths == null || tracksSnapshot == null || watcher?.watching != true) rescanLocked()
+                else updateFilesLocked(paths)
+            }
             if (changed) {
-                publishRowsLocked()
-                for (listener in listeners) runCatching { listener() }.onFailure { Log.w(TAG, "Слушатель библиотеки", it) }
+                notifyChanged()
+                onFilesChanged()
             }
         })
+        // Изменения во время регистрации должны попасть в первый снимок.
+        synchronized(lock) { tracksSnapshot = null }
+    }
+
+    private fun updateFilesLocked(paths: Set<Path>): Boolean {
+        var changed = false
+        for (file in paths) {
+            val path = file.toString()
+            val old = entries[path]
+            val attrs = try {
+                Files.readAttributes(file, BasicFileAttributes::class.java)
+            } catch (_: java.nio.file.NoSuchFileException) {
+                if (entries.remove(path) != null) changed = true
+                continue
+            } catch (_: java.io.IOException) {
+                return rescanLocked(forcePublish = changed)
+            }
+            if (!attrs.isRegularFile) return rescanLocked(forcePublish = changed)
+            val root = folders().map { it.toPath() }.filter { file.startsWith(it) }.maxByOrNull { it.nameCount }
+                ?: return rescanLocked(forcePublish = changed)
+            if (file.nameCount - root.nameCount > MAX_DEPTH) continue
+            var parent: Path? = file.parent
+            var hidden = false
+            while (parent != null && parent.startsWith(root)) {
+                if (parent.fileName?.toString()?.startsWith(".") == true || Files.exists(parent.resolve(".nomedia"))) {
+                    hidden = true
+                    break
+                }
+                parent = parent.parent
+            }
+            if (hidden) {
+                if (entries.remove(path) != null) changed = true
+                continue
+            }
+            val modified = attrs.lastModifiedTime().toMillis()
+            if (old?.size == attrs.size() && old.modified == modified) continue
+            entries[path] = probe(path, attrs.size(), modified)
+            changed = true
+        }
+        if (changed) publishLocked(save = true)
+        return changed
     }
 
     /** true — состав или сведения треков изменились. */
-    private fun rescanLocked(): Boolean {
+    private fun rescanLocked(forcePublish: Boolean = false): Boolean {
         val wanted = HashMap<String, LongArray>()
         for (root in folders()) if (root.isDirectory) collectFiles(root, wanted)
         loadCache()
         val kept = HashMap<String, Entry>()
-        var changed = false
+        var changed = forcePublish
         for ((path, stamp) in wanted) {
             val known = entries[path]
             val entry = if (known != null && known.size == stamp[0] && known.modified == stamp[1]) {
@@ -231,28 +279,31 @@ internal class MusicLibrary(
             kept[path] = entry
         }
         if (kept.size != entries.size) changed = true
+        if (!changed && tracksSnapshot != null) return false
         entries = kept
-        val info = kept.values
-            .filter { !it.broken && (it.durationMs <= 0L || it.durationMs > MIN_DURATION_MS) }
-            .map { trackInfo(it) }
-            // недавние первыми; при равенстве — по имени файла, чтобы порядок не дрожал между запусками
-            .sortedWith(compareByDescending<TrackInfo> { it.track.dateAdded }.thenBy { it.track.filePath })
-        index = info
-        rows = info.map { MediaAudioRow(it.track.id, it.track.title, it.track.artist, it.albumId, it.track.filePath ?: "", it.track.durationMs, it.track.album, it.track.dateAdded) }
-        val sources = HashMap<Long, String>()
-        for (item in info) {
-            if (item.picture && item.albumId !in sources) sources[item.albumId] = item.track.filePath ?: continue
-        }
-        artSource = sources
-        if (changed) {
-            saveCache()
-            cleanArt(sources.keys)
-        }
+        publishLocked(changed)
         return changed
     }
 
-    private fun publishRowsLocked() {
-        context.contentResolver.notifyChange(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, null)
+    private fun publishLocked(save: Boolean) {
+        val info = entries.values.asSequence()
+            .filter { !it.broken && (it.durationMs <= 0L || it.durationMs > MIN_DURATION_MS) }
+            .map { entry -> entry.info ?: trackInfo(entry).also { entry.info = it } }
+            // недавние первыми; при равенстве — по имени файла, чтобы порядок не дрожал между запусками
+            .sortedWith(compareByDescending<TrackInfo> { it.track.dateAdded }.thenBy { it.track.filePath })
+        val sources = HashMap<Long, String>()
+        val tracks = ArrayList<AudioTrack>(entries.size)
+        for (item in info) {
+            tracks.add(item.track)
+            if (item.picture && item.albumId !in sources) sources[item.albumId] = item.track.filePath ?: continue
+        }
+        tracksSnapshot = java.util.Collections.unmodifiableList(tracks)
+        rowsSnapshot = null
+        artSource = sources
+        if (save) {
+            saveCache()
+            cleanArt(sources.keys)
+        }
     }
 
     private fun notifyChanged() {
@@ -277,7 +328,7 @@ internal class MusicLibrary(
                     if (isAudioFile(name) && !name.startsWith(".")) {
                         runCatching {
                             // атрибуты самого файла, а не символической ссылки на него
-                            val real = Files.readAttributes(file, BasicFileAttributes::class.java)
+                            val real = if (attrs.isSymbolicLink) Files.readAttributes(file, BasicFileAttributes::class.java) else attrs
                             into[file.toAbsolutePath().normalize().toString()] =
                                 longArrayOf(real.size(), real.lastModifiedTime().toMillis())
                         }
@@ -359,19 +410,23 @@ internal class MusicLibrary(
 
     private fun saveCache() {
         runCatching {
-            val files = JSONArray()
-            for (entry in entries.values) {
-                files.put(
-                    JSONObject()
+            cacheFile.parentFile?.mkdirs()
+            val temporary = File(cacheFile.parentFile, cacheFile.name + ".tmp")
+            // Тот же JSON v1, но без второго полного дерева и строки размером со всю медиатеку.
+            temporary.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write("""{"version":1,"files":[""")
+                var first = true
+                for (entry in entries.values) {
+                    if (!first) writer.write(",")
+                    first = false
+                    writer.write(JSONObject()
                         .put("p", entry.path).put("s", entry.size).put("m", entry.modified)
                         .putOpt("t", entry.title).putOpt("a", entry.artist).putOpt("b", entry.album).putOpt("g", entry.albumArtist)
                         .put("d", entry.durationMs).put("r", entry.bitRate).put("i", entry.picture).put("x", entry.broken)
-                )
+                        .toString())
+                }
+                writer.write("]}")
             }
-            val root = JSONObject().put("version", 1).put("files", files)
-            cacheFile.parentFile?.mkdirs()
-            val temporary = File(cacheFile.parentFile, cacheFile.name + ".tmp")
-            temporary.writeText(root.toString(), Charsets.UTF_8)
             if (!temporary.renameTo(cacheFile)) {
                 temporary.copyTo(cacheFile, overwrite = true)
                 temporary.delete()

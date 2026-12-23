@@ -30,7 +30,7 @@ internal object EncodedImageDecoder {
     /** Размеры закодированного изображения без полной раскодировки; null, если формат не поддерживается. */
     fun probeSize(bytes: ByteArray): Pair<Int, Int>? {
         val skia = runCatching {
-            Image.makeFromEncoded(bytes).let { image ->
+            Image.makeFromEncoded(bytes).use { image ->
                 if (image.width > 0 && image.height > 0) image.width to image.height else null
             }
         }.getOrNull()
@@ -52,23 +52,22 @@ internal object EncodedImageDecoder {
     }
 
     private fun decodeWithSkia(bytes: ByteArray, targetWidth: Int, targetHeight: Int): Bitmap? {
-        val image = Image.makeFromEncoded(bytes)
-        val srcW = image.width
-        val srcH = image.height
-        if (srcW <= 0 || srcH <= 0) return null
-        val w = if (targetWidth > 0) targetWidth else srcW
-        val h = if (targetHeight > 0) targetHeight else srcH
-        val target = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val sampling = if (w * 2 <= srcW || h * 2 <= srcH) SamplingMode.MITCHELL else SamplingMode.LINEAR
-        org.jetbrains.skia.Canvas(target.skia).drawImageRect(
-            image,
-            org.jetbrains.skia.Rect.makeWH(srcW.toFloat(), srcH.toFloat()),
-            org.jetbrains.skia.Rect.makeWH(w.toFloat(), h.toFloat()),
-            sampling,
-            org.jetbrains.skia.Paint(),
-            true
-        )
-        return target
+        return Image.makeFromEncoded(bytes).use { image ->
+            val srcW = image.width
+            val srcH = image.height
+            if (srcW <= 0 || srcH <= 0) return null
+            val w = if (targetWidth > 0) targetWidth else srcW
+            val h = if (targetHeight > 0) targetHeight else srcH
+            val target = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val sampling = if (w * 2 <= srcW || h * 2 <= srcH) SamplingMode.MITCHELL else SamplingMode.LINEAR
+            org.jetbrains.skia.Canvas(target.skia).use { canvas ->
+                canvas.drawImageRect(
+                    image, org.jetbrains.skia.Rect.makeWH(srcW.toFloat(), srcH.toFloat()),
+                    org.jetbrains.skia.Rect.makeWH(w.toFloat(), h.toFloat()), sampling, null, true
+                )
+            }
+            target
+        }
     }
 
     private fun decodeWithImageIo(bytes: ByteArray, targetWidth: Int, targetHeight: Int): Bitmap? {

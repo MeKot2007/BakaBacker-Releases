@@ -93,7 +93,6 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 // ==================== Безопасное хранение сессии SoundCloud ====================
@@ -217,8 +216,8 @@ object SoundCloudApi {
         val expiresAtRealtimeMs: Long
     )
 
-    private val streamInfoCache = ConcurrentHashMap<String, CachedStreamInfo>()
-    private val qualityLabelCache = ConcurrentHashMap<String, String>()
+    private val streamInfoCache = boundedPlayerCache<String, CachedStreamInfo>(96)
+    private val qualityLabelCache = boundedPlayerCache<String, String>(256)
 
     @Volatile
     private var activeOAuthToken: String? = null

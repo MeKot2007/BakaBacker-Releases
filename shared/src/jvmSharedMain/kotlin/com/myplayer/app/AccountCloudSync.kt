@@ -76,9 +76,16 @@ data class LocalTrackIndexEntry(
     val durationMs: Long
 )
 
-/**
- * Детерминированная логика сопоставления треков и склейки плейлистов (тестируется на JVM без Android).
- */
+/** Индексы живут одну операцию синхронизации. При совпадении ID оба остаются пустыми. */
+class LibraryMatchIndex(private val tracks: List<LocalTrackIndexEntry>) {
+    private val byFile by lazy { tracks.groupBy { it.fileName.trim().lowercase(Locale.ROOT) } }
+    private val byTitle by lazy { tracks.groupBy { AccountCloudSyncLogic.normalizeText(it.title) } }
+
+    fun file(name: String) = byFile[name].orEmpty()
+    fun title(name: String) = byTitle[name].orEmpty()
+}
+
+/** Сопоставление треков и объединение плейлистов. */
 object AccountCloudSyncLogic {
     private val SPACE_REGEX = Regex("\\s+")
 
@@ -101,7 +108,8 @@ object AccountCloudSyncLogic {
     fun matchTrackId(
         sig: CloudTrackSignature,
         library: List<LocalTrackIndexEntry>,
-        byId: Map<Long, LocalTrackIndexEntry> = library.associateBy { it.id }
+        byId: Map<Long, LocalTrackIndexEntry> = library.associateBy { it.id },
+        index: LibraryMatchIndex = LibraryMatchIndex(library)
     ): Long? {
         if (library.isEmpty()) return null
 
@@ -124,7 +132,7 @@ object AccountCloudSyncLogic {
 
         // 2. По точному имени файла
         if (normFile.isNotEmpty()) {
-            val fileMatches = library.filter { it.fileName.trim().lowercase(Locale.ROOT) == normFile }
+            val fileMatches = index.file(normFile)
             if (fileMatches.size == 1) return fileMatches[0].id
             if (fileMatches.size > 1) {
                 val best = if (sig.durationMs > 0L) {
@@ -136,8 +144,8 @@ object AccountCloudSyncLogic {
 
         // 3. По (название + исполнитель)
         if (normTitle.isNotEmpty() && normArtist.isNotEmpty() && !normArtist.contains("unknown") && !normArtist.contains("неизвест")) {
-            val taMatches = library.filter {
-                normalizeText(it.title) == normTitle && normalizeText(it.artist) == normArtist
+            val taMatches = index.title(normTitle).filter {
+                normalizeText(it.artist) == normArtist
             }
             if (taMatches.size == 1) return taMatches[0].id
             if (taMatches.size > 1) {
@@ -150,8 +158,7 @@ object AccountCloudSyncLogic {
 
         // 4. По названию + длительности ±3.5 сек
         if (normTitle.isNotEmpty() && sig.durationMs > 0L) {
-            val titleMatches = library.filter {
-                normalizeText(it.title) == normTitle &&
+            val titleMatches = index.title(normTitle).filter {
                     it.durationMs > 0L &&
                     abs(it.durationMs - sig.durationMs) <= 3_500L
             }
@@ -172,7 +179,8 @@ object AccountCloudSyncLogic {
     fun reconcilePlaylistWithLibrary(
         playlist: UserPlaylist,
         library: List<LocalTrackIndexEntry>,
-        byId: Map<Long, LocalTrackIndexEntry> = library.associateBy { it.id }
+        byId: Map<Long, LocalTrackIndexEntry> = library.associateBy { it.id },
+        index: LibraryMatchIndex = LibraryMatchIndex(library)
     ): UserPlaylist {
         if (library.isEmpty()) return playlist
 
@@ -182,7 +190,7 @@ object AccountCloudSyncLogic {
 
         if (playlist.cloudTracks.isNotEmpty()) {
             for (sig in playlist.cloudTracks) {
-                val matchedId = matchTrackId(sig, library, byId)
+                val matchedId = matchTrackId(sig, library, byId, index)
                 if (matchedId != null) {
                     resolvedIds.add(matchedId)
                     val entry = byId[matchedId]
@@ -658,6 +666,7 @@ object AccountCloudSyncManager {
                 LocalTrackIndexEntry(it.id, it.title, it.artist, it.album, it.fileName, it.durationMs)
             }
             val indexById = indexEntries.associateBy { it.id }
+            val matchIndex = LibraryMatchIndex(indexEntries)
 
             val restoredPlaylists: List<UserPlaylist>? = if (playlistsArr != null) {
                 buildList {
@@ -685,7 +694,7 @@ object AccountCloudSyncManager {
                             updatedAt = maxOf(createdAt, plUpdatedAt),
                             cloudTracks = sigs
                         )
-                        add(AccountCloudSyncLogic.reconcilePlaylistWithLibrary(rawPl, indexEntries, indexById))
+                        add(AccountCloudSyncLogic.reconcilePlaylistWithLibrary(rawPl, indexEntries, indexById, matchIndex))
                     }
                 }
             } else null

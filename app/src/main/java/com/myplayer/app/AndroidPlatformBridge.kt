@@ -34,6 +34,15 @@ class AndroidPlatformBridge(private val app: Application) : PlatformBridge {
 
     override fun appContext(): Context = app
 
+    override fun coverCachePolicy(): CoverCachePolicy =
+        (app as? BakaBackerApp)?.coverCachePolicy ?: super.coverCachePolicy()
+
+    override fun batteryPercent(): Int? = runCatching {
+        app.getSystemService(android.os.BatteryManager::class.java)
+            ?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 }
+    }.getOrNull()
+
     override fun connectPlaybackTransport(
         context: Context,
         onConnected: (PlayerTransport?) -> Unit
@@ -205,6 +214,7 @@ class AndroidPlatformBridge(private val app: Application) : PlatformBridge {
     ): Boolean {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        var scratch = ByteArray(0)
         try {
             extractor.setDataSource(context, uri, null)
             var audioTrackIndex = -1
@@ -279,11 +289,11 @@ class AndroidPlatformBridge(private val app: Application) : PlatformBridge {
                         if (outBuf != null && bufferInfo.size > 0) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val bytes = ByteArray(bufferInfo.size)
-                            outBuf.get(bytes)
+                            if (scratch.size < bufferInfo.size) scratch = ByteArray(bufferInfo.size)
+                            outBuf.get(scratch, 0, bufferInfo.size)
                             val progress = (lastInputPtsUs.toFloat() / durationUs).coerceIn(0f, 1f)
                             stop = !sink.onChunk(
-                                PcmChunk(bufferInfo.presentationTimeUs, progress, sampleRate, channels, encoding, bytes, 0, bytes.size)
+                                PcmChunk(bufferInfo.presentationTimeUs, progress, sampleRate, channels, encoding, scratch, 0, bufferInfo.size)
                             )
                         }
                         codec.releaseOutputBuffer(outIdx, false)

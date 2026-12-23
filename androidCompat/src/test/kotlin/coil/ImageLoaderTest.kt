@@ -10,6 +10,8 @@ import coil.request.ErrorResult
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
@@ -54,6 +56,20 @@ class ImageLoaderTest {
     private fun newLoader(): ImageLoader = ImageLoader.Builder(android.content.Context()).build()
 
     private fun tempDir(): File = java.nio.file.Files.createTempDirectory("coil_test").toFile()
+
+    @Test
+    fun concurrentRequestsDecodeOnceAndSharePixels() = runBlocking {
+        val loader = newLoader()
+        val file = makePngFile(tempDir(), "shared.png", 1024, 1024)
+        val request = ImageRequest.Builder(android.content.Context()).data(file).size(128).build()
+        val results = List(24) { async { assertIs<SuccessResult>(loader.execute(request)) } }.awaitAll()
+        assertEquals(1, results.count { it.dataSource == DataSource.DISK })
+        assertEquals(23, results.count { it.dataSource == DataSource.MEMORY_CACHE })
+        assertTrue(results.all { it.drawable === results.first().drawable })
+        assertTrue(loader.memoryCache.maxSize <= 64L * 1024 * 1024)
+        assertEquals(128 * 128 * 4L, loader.memoryCache.size)
+        loader.shutdown()
+    }
 
     @Test
     fun loadsPngFileAtOriginalSize() = runBlocking {

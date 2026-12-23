@@ -4,6 +4,14 @@ import android.content.Context
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import coil.decode.DataSource
+import coil.decode.LoadedValue
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import coil.decode.loadRequestValue
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
@@ -53,6 +61,41 @@ class ImageLoader private constructor(private val settings: Settings) {
         get() = settings.allowHardware
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // На быстрой прокрутке сотни ячеек могут одновременно запросить обложки.
+    // Отдельные лимиты не позволяют медленному серверу остановить локальные файлы.
+    private val localLoads = Semaphore(3)
+    private val remoteLoads = Semaphore(4)
+    private val loadLocks = Array(128) { Mutex() }
+
+    private suspend fun load(request: ImageRequest, key: String?): LoadedValue {
+        val data = request.data
+        val url = when (data) {
+            is String -> data
+            is android.net.Uri -> data.toString()
+            else -> ""
+        }
+        val slots = if (url.startsWith("http://", true) || url.startsWith("https://", true)) remoteLoads else localLoads
+        return slots.withPermit {
+            val result = runInterruptible { loadRequestValue(request, this) }
+            currentCoroutineContext().ensureActive()
+            if (request.memoryCachePolicy.writeEnabled && key != null &&
+                (result.value is ImageBitmap || result.value is ImageVector)
+            ) {
+                memoryCache.setValue(key, MemoryCache.Value(result.value, result.isSampled))
+            }
+            result
+        }
+    }
+
+    private suspend fun loadOrReuse(request: ImageRequest, key: String?): LoadedValue {
+        if (key == null || !request.memoryCachePolicy.readEnabled) return load(request, key)
+        fun cached() = memoryCache.getValue(key)?.let { LoadedValue(it.value, it.isSampled, DataSource.MEMORY_CACHE) }
+        cached()?.let { return it }
+        // Ограниченная таблица блокировок не удерживает ключи после запроса.
+        return loadLocks[key.hashCode() and (loadLocks.size - 1)].withLock {
+            cached() ?: load(request, key)
+        }
+    }
 
     /**
      * Загружает изображение и возвращает результат; никогда не выбрасывает исключений
@@ -84,29 +127,7 @@ class ImageLoader private constructor(private val settings: Settings) {
             val keyString = request.effectiveMemoryCacheKey()
             val key = keyString?.let { MemoryCache.Key(it) }
 
-            if (request.memoryCachePolicy.readEnabled && keyString != null) {
-                val cached = memoryCache.getValue(keyString)
-                if (cached != null) {
-                    val result = SuccessResult(
-                        request = request,
-                        drawable = cached.value,
-                        memoryCacheKey = key,
-                        dataSource = DataSource.MEMORY_CACHE,
-                        isPlaceholderMemoryCacheKeySet = request.placeholderMemoryCacheKey != null,
-                        isSampled = cached.isSampled
-                    )
-                    listener?.onSuccess?.let { dispatchMain { it(request, result.metadata) } }
-                    return result
-                }
-            }
-
-            val loaded = loadRequestValue(request, this)
-            if (request.memoryCachePolicy.writeEnabled && keyString != null &&
-                (loaded.value is ImageBitmap || loaded.value is ImageVector)
-            ) {
-                memoryCache.setValue(keyString, MemoryCache.Value(loaded.value, loaded.isSampled))
-            }
-
+            val loaded = loadOrReuse(request, keyString)
             val result = SuccessResult(
                 request = request,
                 drawable = loaded.value,
@@ -141,7 +162,7 @@ class ImageLoader private constructor(private val settings: Settings) {
 
     /**
      * Построитель загрузчика (аналог ImageLoader.Builder из Coil 2).
-     * Если кэши не заданы явно, используется память 192 МБ и дисковый кэш
+     * Если кэши не заданы явно, используется до 64 МиБ памяти и дисковый кэш
      * в cacheDir/coil_disk_cache.
      */
     class Builder(private val context: Context) {
@@ -210,7 +231,8 @@ class ImageLoader private constructor(private val settings: Settings) {
 
     companion object {
         /** Лимит памяти по умолчанию. */
-        private const val DEFAULT_MEMORY_CACHE_BYTES = 192L * 1024L * 1024L
+        private val DEFAULT_MEMORY_CACHE_BYTES =
+            (Runtime.getRuntime().maxMemory() / 16).coerceIn(8L * 1024 * 1024, 64L * 1024 * 1024)
 
         /** Лимит дискового кэша по умолчанию. */
         private const val DEFAULT_DISK_CACHE_BYTES = 128L * 1024L * 1024L

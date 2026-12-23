@@ -20,6 +20,15 @@ import kotlin.test.assertTrue
 class LauncherIconResourcesTest {
 
     @Test
+    fun `track rows share the vinyl bitmap even when there are hundreds of slots`() {
+        val id = SharedR.drawable.art_cover_vinyl_placeholder
+        val first = assertNotNull(DesktopResources.imageBitmap(id))
+        repeat(250) { kotlin.test.assertSame(first, DesktopResources.imageBitmap(id)) }
+        assertTrue(first.width > 0 && first.height > 0)
+        first.toPixelMap()
+    }
+
+    @Test
     fun `colors come from the values directory`() {
         assertEquals(0xFFAD0624.toInt(), DesktopResources.color("ic_launcher_chibi_teto_bg"))
         assertEquals(0xFFE3E3E3.toInt(), DesktopResources.color("ic_launcher_background"))

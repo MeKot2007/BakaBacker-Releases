@@ -6,6 +6,42 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PcmRingTest {
+    @Test
+    fun `lazy pages preserve multichannel samples over both page and ring boundaries`() {
+        val ring = PcmRing()
+        val frames = 23_003
+        val channels = 3
+        ring.configure(channels, frames)
+        assertEquals(0L, ring.allocatedBytes())
+        ring.reset(21_100)
+        val source = DoubleArray(frames * channels + 5) { it * 0.125 }
+        assertEquals(1, ring.write(source, 5, 1))
+        assertTrue(ring.allocatedBytes() < frames * channels * 8L)
+        assertEquals(frames - 1, ring.write(source, 8, frames - 1))
+        val out = DoubleArray(source.size)
+        assertEquals(frames, ring.read(21_100, out, 5, frames))
+        assertEquals(frames, ring.readAdd(21_100, out, 5, frames))
+        for (i in 5 until out.size) assertEquals(source[i] * 2, out[i])
+        ring.release()
+        assertEquals(0L, ring.allocatedBytes())
+        assertEquals(0, ring.read(0, out, 0, 1))
+    }
+
+    @Test
+    fun `normal rate releases high resolution capacity but neighbouring rates reuse pages`() {
+        val ring = PcmRing()
+        ring.configure(2, 192_000)
+        ring.write(DoubleArray(4096), 0, 2048)
+        ring.configure(2, 48_000)
+        assertEquals(48_000, ring.capacityFrames)
+        assertEquals(0L, ring.allocatedBytes())
+        ring.write(DoubleArray(4096), 0, 2048)
+        val allocated = ring.allocatedBytes()
+        ring.configure(2, 44_100)
+        assertEquals(allocated, ring.allocatedBytes())
+        assertEquals(0L, ring.available())
+    }
+
     private fun fill(values: DoubleArray, from: Int, count: Int, base: Double) {
         for (i in 0 until count) values[from + i] = base + i
     }

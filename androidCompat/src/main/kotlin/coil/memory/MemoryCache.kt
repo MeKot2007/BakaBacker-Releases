@@ -56,6 +56,10 @@ class MemoryCache private constructor(private val maxSizeBytes: Long) {
 
     /** Кладёт значение в кэш, при необходимости вытесняя самые давние. */
     fun set(key: Key, value: Value) = synchronized(lock) {
+        if (value.sizeBytes > maxSizeBytes) {
+            map.remove(key)?.let { totalBytes -= it.sizeBytes }
+            return@synchronized
+        }
         val old = map.put(key, value)
         totalBytes += value.sizeBytes - (old?.sizeBytes ?: 0L)
         trimLocked()
@@ -77,9 +81,11 @@ class MemoryCache private constructor(private val maxSizeBytes: Long) {
     }
 
     /** Вытесняет самые давние элементы, пока суммарный вес превышает лимит (под блокировкой). */
-    private fun trimLocked() {
+    fun trimToSize(bytes: Long) = synchronized(lock) { trimLocked(bytes.coerceIn(0L, maxSizeBytes)) }
+
+    private fun trimLocked(limit: Long = maxSizeBytes) {
         val iterator = map.entries.iterator()
-        while (totalBytes > maxSizeBytes && iterator.hasNext()) {
+        while (totalBytes > limit && iterator.hasNext()) {
             val entry = iterator.next()
             totalBytes -= entry.value.sizeBytes
             iterator.remove()

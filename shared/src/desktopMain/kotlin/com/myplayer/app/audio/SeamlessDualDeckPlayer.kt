@@ -135,7 +135,7 @@ internal class SeamlessDualDeckPlayer(
     private val items = ArrayList<TransportItem>()
 
     /** Длительности источников (uri → мкс), узнанные при открытии. */
-    private val knownDurations = HashMap<String, Long>()
+    private val knownDurations = com.myplayer.app.boundedPlayerCache<String, Long>(512)
 
     /** Источники, которые не открылись при подготовке следующего трека: через них очередь перескакивает. */
     private val brokenUris = HashSet<String>()
@@ -647,6 +647,8 @@ internal class SeamlessDualDeckPlayer(
         if (activeVoice === voice) activeVoice = null
         if (primedVoice === voice) primedVoice = null
         fadingVoices.remove(voice)
+        // После кроссфейда у той же деки может остаться новый голос.
+        if (!deckInUseLocked(voice.deck)) voice.deck.cancelIfUnused()
     }
 
     /** Голос уступает место новому: затихает за [fadeMs] и снимается с линии. */

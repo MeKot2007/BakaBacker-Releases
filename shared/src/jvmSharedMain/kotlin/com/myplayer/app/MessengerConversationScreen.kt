@@ -166,7 +166,10 @@ import coil.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 private object MessengerArtBitmapCache {
-    private val cache = LruCache<String, ImageBitmap>(72)
+    private val cache = object : LruCache<String, ImageBitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width * value.height * 4).coerceAtLeast(1)
+    }
     fun decode(key: String, b64: String): ImageBitmap? {
         if (b64.isBlank()) return null
         cache.get(key)?.let { return it }

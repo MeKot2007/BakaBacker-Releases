@@ -169,6 +169,7 @@ internal object ComponentHost {
     // ---- Activity: экземпляр на класс (singleTop), своё Compose-окно ----------------------------------
 
     private class RunningActivity(val activity: Activity, val lifecycle: LifecycleRegistry?) {
+        var resumed = false
         var window: ComposeWindow? = null
         var viewModelStore: ViewModelStore? = null
     }
@@ -191,6 +192,7 @@ internal object ComponentHost {
             running.activity.intent = intent
             lifecycleStep("onNewIntent ${cls.name}") { running.activity.onNewIntent(intent) }
             running.window?.let { window ->
+                window.extendedState = window.extendedState and Frame.ICONIFIED.inv()
                 window.isVisible = true
                 window.toFront()
             }
@@ -205,16 +207,40 @@ internal object ComponentHost {
             .onSuccess {
                 (activity as? ViewModelStoreOwner)?.let { running.viewModelStore = it.viewModelStore }
                 applicationCallbacks { it.dispatchActivityCreated(activity, null) }
-                running.lifecycle?.currentState = Lifecycle.State.STARTED
-                lifecycleStep("onStart ${cls.name}") { activity.onStart() }
-                applicationCallbacks { it.dispatchActivityStarted(activity) }
-                running.lifecycle?.currentState = Lifecycle.State.RESUMED
-                lifecycleStep("onResume ${cls.name}") { activity.onResume() }
-                applicationCallbacks { it.dispatchActivityResumed(activity) }
+                updateVisibility(running)
             }
             .onFailure {
                 synchronized(activities) { activities.remove(cls.name) }
             }
+    }
+
+    private fun updateVisibility(running: RunningActivity) {
+        val window = running.window
+        val shown = window == null || (window.isVisible && window.extendedState and Frame.ICONIFIED == 0)
+        if (shown == running.resumed) return
+        val activity = running.activity
+        if (synchronized(activities) { activities[activity.javaClass.name] } !== running) return
+        running.resumed = shown
+        if (shown) {
+            running.lifecycle?.currentState = Lifecycle.State.STARTED
+            lifecycleStep("onStart ${activity.javaClass.name}") { activity.onStart() }
+            applicationCallbacks { it.dispatchActivityStarted(activity) }
+            running.lifecycle?.currentState = Lifecycle.State.RESUMED
+            lifecycleStep("onResume ${activity.javaClass.name}") { activity.onResume() }
+            applicationCallbacks { it.dispatchActivityResumed(activity) }
+        } else {
+            pauseActivity(running)
+        }
+    }
+
+    private fun pauseActivity(running: RunningActivity) {
+        val activity = running.activity
+        running.lifecycle?.currentState = Lifecycle.State.STARTED
+        lifecycleStep("onPause ${activity.javaClass.name}") { activity.onPause() }
+        applicationCallbacks { it.dispatchActivityPaused(activity) }
+        running.lifecycle?.currentState = Lifecycle.State.CREATED
+        lifecycleStep("onStop ${activity.javaClass.name}") { activity.onStop() }
+        applicationCallbacks { it.dispatchActivityStopped(activity) }
     }
 
     /** Параметры окна Activity; отдельно от показа, чтобы проверить их без настоящего окна. */
@@ -271,6 +297,14 @@ internal object ComponentHost {
         if (spec.alwaysOnTop) runCatching { window.isAlwaysOnTop = true }
         // Esc работает как системная кнопка «Назад»: окно Compose само превращает его в событие «назад»,
         // а ComposeBackBridge в корневой композиции передаёт это событие стеку BackHandler
+        // Сворачивание и скрытие в трей останавливают подписки UI, сохраняя ViewModel.
+        if (running != null) {
+            window.addWindowStateListener { updateVisibility(running) }
+            window.addComponentListener(object : java.awt.event.ComponentAdapter() {
+                override fun componentShown(e: java.awt.event.ComponentEvent) = updateVisibility(running)
+                override fun componentHidden(e: java.awt.event.ComponentEvent) = updateVisibility(running)
+            })
+        }
         window.addWindowListener(object : WindowAdapter() {
             override fun windowClosing(e: WindowEvent) {
                 if (AndroidCompatEnv.windowCloseHandler?.invoke(activity) == true) {
@@ -324,12 +358,7 @@ internal object ComponentHost {
     /** finish(): жизненный цикл до DESTROYED и закрытие окна. */
     fun finishActivity(activity: Activity, windowDisposed: Boolean) {
         val running = synchronized(activities) { activities.remove(activity.javaClass.name) } ?: return
-        running.lifecycle?.currentState = Lifecycle.State.STARTED
-        lifecycleStep("onPause ${activity.javaClass.name}") { activity.onPause() }
-        applicationCallbacks { it.dispatchActivityPaused(activity) }
-        running.lifecycle?.currentState = Lifecycle.State.CREATED
-        lifecycleStep("onStop ${activity.javaClass.name}") { activity.onStop() }
-        applicationCallbacks { it.dispatchActivityStopped(activity) }
+        if (running.resumed) pauseActivity(running)
         lifecycleStep("onDestroy ${activity.javaClass.name}") { activity.onDestroy() }
         applicationCallbacks { it.dispatchActivityDestroyed(activity) }
         running.lifecycle?.currentState = Lifecycle.State.DESTROYED
