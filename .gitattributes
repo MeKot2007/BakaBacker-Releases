@@ -1,0 +1,43 @@
+# Единые переводы строк для команды на Windows и Linux
+* text=auto
+
+# Скрипты оболочки и Gradle Wrapper для Linux/macOS — всегда LF
+gradlew text eol=lf
+*.sh text eol=lf
+
+# Windows-скрипты — всегда CRLF
+gradlew.bat text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Исходники и конфиги — в репозитории всегда LF
+*.kt text eol=lf
+*.kts text eol=lf
+*.java text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.xml text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.properties text eol=lf
+*.md text eol=lf
+*.pro text eol=lf
+*.gitignore text eol=lf
+*.gitattributes text eol=lf
+
+# Бинарные файлы
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.jar binary
+*.mp3 binary
+*.wav binary
+*.flac binary
+*.ogg binary
+*.opus binary
+*.m4a binary
+*.dll binary
+*.so binary
+*.dylib binary
