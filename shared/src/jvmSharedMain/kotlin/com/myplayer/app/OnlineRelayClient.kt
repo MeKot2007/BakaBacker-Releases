@@ -204,7 +204,7 @@ data class OnlinePeerInfo(
  * Лёгкий клиент RFC 6455 WebSocket без сторонних зависимостей поверх java.net.Socket.
  * Работает напрямую с сервером BakaBacker Online Relay (ws://host:port/).
  */
-class OnlineRelayClient(
+open class OnlineRelayClient(
     private val serverAddress: String
 ) {
     var onConnected: (() -> Unit)? = null
@@ -234,9 +234,9 @@ class OnlineRelayClient(
     @Volatile private var connected = false
     private var readerThread: Thread? = null
 
-    fun isConnected(): Boolean = connected && !closed
+    open fun isConnected(): Boolean = connected && !closed
 
-    fun connectAsync() {
+    open fun connectAsync() {
         if (closed) return
         val t = Thread({
             runConnectionLoop()
@@ -578,11 +578,11 @@ class OnlineRelayClient(
         }
     }
 
-    fun requestRoomList(game: String) {
+    open fun requestRoomList(game: String) {
         sendJson(JSONObject().put("t", "list").put("game", game))
     }
 
-    fun createRoom(
+    open fun createRoom(
         game: String,
         playerName: String,
         maxPlayers: Int,
@@ -599,7 +599,7 @@ class OnlineRelayClient(
         sendJson(obj)
     }
 
-    fun joinRoom(
+    open fun joinRoom(
         code: String,
         game: String,
         playerName: String,
@@ -614,7 +614,7 @@ class OnlineRelayClient(
         sendJson(obj)
     }
 
-    fun sendPayload(to: String, dataLine: String) {
+    open fun sendPayload(to: String, dataLine: String) {
         sendJson(
             JSONObject()
                 .put("t", "send")
@@ -628,7 +628,7 @@ class OnlineRelayClient(
      * при перегрузке сокета сохраняется только самое свежее сообщение для пары `(to, key)`,
      * не раздувая очередь отправки.
      */
-    fun sendCoalescedPayload(to: String, key: String, payload: String) {
+    open fun sendCoalescedPayload(to: String, key: String, payload: String) {
         if (closed || !connected) return
         val shouldSchedule: Boolean
         synchronized(coalesceLock) {
@@ -680,15 +680,15 @@ class OnlineRelayClient(
         }
     }
 
-    fun lockRoom() {
+    open fun lockRoom() {
         sendJson(JSONObject().put("t", "lock"))
     }
 
-    fun leaveRoom() {
+    open fun leaveRoom() {
         sendJson(JSONObject().put("t", "leave"))
     }
 
-    fun close(sendLeave: Boolean = false) {
+    open fun close(sendLeave: Boolean = false) {
         if (closed) return
         val prevOut = outputStream
         val prevSock = socket

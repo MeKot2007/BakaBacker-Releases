@@ -2226,7 +2226,15 @@ class PlayerViewModel : ViewModel() {
     fun togglePlayPause() {
         waveStartJob?.cancel()
         val c = transport ?: return
-        if (c.mediaItemCount == 0) { _uiState.value.filteredTracks.firstOrNull()?.let { playTrack(it) }; return }
+        if (c.mediaItemCount == 0) {
+            val state = _uiState.value
+            val resumeQueue = state.playbackQueue.map { it.track }.ifEmpty { currentPlaylist }.takeIf { it.isNotEmpty() }
+            val resumeTrack = state.currentTrack
+                ?: resumeQueue?.firstOrNull()
+                ?: state.filteredTracks.firstOrNull()
+            resumeTrack?.let { playTrack(it, resumeQueue) }
+            return
+        }
         if (c.isPlaying) c.pause() else c.play()
     }
 

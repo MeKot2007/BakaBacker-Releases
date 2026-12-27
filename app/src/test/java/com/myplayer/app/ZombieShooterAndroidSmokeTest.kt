@@ -85,9 +85,9 @@ class ZombieShooterAndroidSmokeTest {
         u16le(bytes, offset) or (u16le(bytes, offset + 2) shl 16)
 
     @Test
-    fun allSeventeenWavSfxAssetsExistOnDiskWithValid16BitPcmRiffWaveHeaders() {
+    fun allTwentyWavSfxAssetsExistOnDiskWithValid16BitPcmRiffWaveHeaders() {
         val rawDir = findRawResDir()
-        assertEquals(17, ZombieSoundEvent.entries.size)
+        assertEquals(20, ZombieSoundEvent.entries.size)
 
         for (event in ZombieSoundEvent.entries) {
             val file = File(rawDir, "${event.sfxResName}.wav")
@@ -210,10 +210,12 @@ class ZombieShooterAndroidSmokeTest {
             playerName = "DroidOne",
             credits = 2500,
             selectedClass = ZombieClass.HEAVY,
-            selectedLocation = ZombieLocation.ONSLAUGHT_HELIPAD
+            selectedLocation = ZombieLocation.ONSLAUGHT_HELIPAD,
+            unlockedWeapons = setOf(ZombieWeaponDef.HOTSPOT_LMG),
+            equippedWeapons = listOf(ZombieWeaponDef.HOTSPOT_LMG, null, null)
         )
-        profile = requireNotNull(profile.unlockWeapon(ZombieWeaponDef.MP5_KRAKEN))
-        profile = requireNotNull(profile.upgradeWeapon(ZombieWeaponDef.MP5_KRAKEN))
+        profile = profile.grantCase(ZombieLootCase("android_smoke_case_1", ZombieCaseTier.FIELD, ZombieBossType.SCAVENGER_BRUTE, 1))
+        profile = requireNotNull(profile.upgradeWeapon(ZombieWeaponDef.HOTSPOT_LMG))
         profile = requireNotNull(profile.allocateSkillPoint(ZombieClass.HEAVY, 0))
         profile = profile.copy(bestScore = 44_000, bestWave = 11, totalKills = 320)
 
@@ -226,8 +228,9 @@ class ZombieShooterAndroidSmokeTest {
         assertEquals("DroidOne", loaded.playerName)
         assertEquals(ZombieClass.HEAVY, loaded.selectedClass)
         assertEquals(ZombieLocation.ONSLAUGHT_HELIPAD, loaded.selectedLocation)
-        assertTrue(ZombieWeaponDef.MP5_KRAKEN in loaded.unlockedWeapons)
-        assertEquals(2, loaded.weaponLevel(ZombieWeaponDef.MP5_KRAKEN))
+        assertTrue(ZombieWeaponDef.HOTSPOT_LMG in loaded.unlockedWeapons)
+        assertEquals(2, loaded.weaponLevel(ZombieWeaponDef.HOTSPOT_LMG))
+        assertEquals(1, loaded.cases.size)
         assertEquals(1, loaded.skillRanksFor(ZombieClass.HEAVY)[0])
         assertEquals(44_000, loaded.bestScore)
 
@@ -290,5 +293,20 @@ class ZombieShooterAndroidSmokeTest {
         assertFalse(decodedSnap.barrels[0].intact)
         assertEquals(1, decodedSnap.hazards.size)
         assertEquals(1, decodedSnap.events.size)
+    }
+
+    @Test
+    fun mainActivityHandlesOrientationChangesWithoutRecreatingRunOrPlayer() {
+        val manifest = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+            File("../app/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.isFile }
+            ?: error("Could not locate app/src/main/AndroidManifest.xml from ${File(".").absolutePath}")
+        val xml = manifest.readText()
+        assertTrue("MainActivity must declare orientation in configChanges", xml.contains("orientation"))
+        assertTrue("MainActivity must declare screenSize in configChanges", xml.contains("screenSize"))
+        assertTrue("MainActivity must declare smallestScreenSize in configChanges", xml.contains("smallestScreenSize"))
+        assertTrue("MainActivity must declare screenLayout in configChanges", xml.contains("screenLayout"))
     }
 }

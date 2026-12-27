@@ -202,7 +202,7 @@ fun Modifier.mouseAim(enabled: Boolean = true, onExit: (() -> Unit)? = null, onA
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 when (event.type) {
-                    PointerEventType.Move -> event.changes.firstOrNull()?.let { onAim(it.position, size) }
+                    PointerEventType.Enter, PointerEventType.Move -> event.changes.firstOrNull()?.let { onAim(it.position, size) }
                     PointerEventType.Press -> if (event.gameButton() == GameMouseButton.PRIMARY) {
                         event.changes.forEach { it.consume() }
                         event.changes.firstOrNull()?.let { onAim(it.position, size) }
@@ -229,6 +229,30 @@ fun Modifier.mouseWheel(enabled: Boolean = true, onScroll: (Float) -> Unit): Mod
                 if (event.type != PointerEventType.Scroll) continue
                 event.changes.forEach { it.consume() }
                 onScroll(event.changes.firstOrNull()?.scrollDelta?.y ?: 0f)
+            }
+        }
+    }
+}
+
+/**
+ * Колесо мыши над элементом (Desktop) с выборочным перехватом: [onScroll] получает шаг колеса
+ * (вниз — положительный, вверх — отрицательный) и возвращает `true`, если событие обработано
+ * и его нужно поглотить (иначе колесо продолжит прокручивать список).
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun Modifier.mouseWheelIf(enabled: Boolean = true, onScroll: (Float) -> Boolean): Modifier {
+    if (!enabled || !AppPlatform.current.handlesGameKeys) return this
+    val currentOnScroll by rememberUpdatedState(onScroll)
+    return pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type != PointerEventType.Scroll) continue
+                val delta = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                if (currentOnScroll(delta)) {
+                    event.changes.forEach { it.consume() }
+                }
             }
         }
     }

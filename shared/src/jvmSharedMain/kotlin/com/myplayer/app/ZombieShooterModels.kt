@@ -20,8 +20,13 @@ const val ZOMBIE_MAX_LEADERBOARD_SCORE = 50_000_000
 const val ZOMBIE_MAX_PLAYER_LEVEL = 30
 const val ZOMBIE_MAX_SKILL_RANK = 5
 const val ZOMBIE_MAX_ITEM_LEVEL = 10
+const val ZOMBIE_CAMERA_ZOOM_BASE = 1.00f
+const val ZOMBIE_CAMERA_ZOOM_DEFAULT = 1.18f
+const val ZOMBIE_CAMERA_ZOOM_MIN = 1.00f
+const val ZOMBIE_CAMERA_ZOOM_MAX = 1.35f
+const val ZOMBIE_CAMERA_ZOOM_STEP = 0.05f
 
-// ==================== Классы персонажа (SAS 4) ====================
+// ==================== Классы персонажа ====================
 
 enum class ZombieClass(
     val title: String,
@@ -38,63 +43,79 @@ enum class ZombieClass(
     val activeSkillDuration: Float,
     val tacticalSkillName: String,
     val tacticalSkillDesc: String,
-    val tacticalSkillCd: Float
+    val tacticalSkillCd: Float,
+    val tacticalSkillDuration: Float = 0f
 ) {
     ASSAULT(
-        title = "Штурмовик",
-        subtitle = "Высокий темп огня, Адреналин и осколочные гранаты",
-        accentColor = Color(0xFFFF8A3D),
-        maxHp = 120,
-        baseSpeed = 215f,
-        armorBonus = 0.05f,
+        title = "Sniper",
+        subtitle = "Винтовки, снайперки, импульс · Адреналин и 5с бронебойных пуль",
+        accentColor = Color(0xFFFF2E4C),
+        maxHp = 100,
+        baseSpeed = 220f,
+        armorBonus = 0.02f,
         reloadSpeedMul = 1.15f,
-        damageMul = 1.10f,
+        damageMul = 1.12f,
         activeSkillName = "Выброс адреналина",
         activeSkillDesc = "+45% темп огня, +35% скорость, +50% перезарядка (5с)",
         activeSkillCd = 14f,
         activeSkillDuration = 5f,
-        tacticalSkillName = "Осколочная граната",
-        tacticalSkillDesc = "Взрыв 160px по прицелу с высоким оглушением",
-        tacticalSkillCd = 10f
+        tacticalSkillName = "Бронебойные пули",
+        tacticalSkillDesc = "На 5.0с выстрелы игнорируют броню/щиты и прошивают строй врагов насквозь",
+        tacticalSkillCd = 14f,
+        tacticalSkillDuration = 5.0f
     ),
     MEDIC(
-        title = "Медик",
-        subtitle = "Поле лечения отряда, крио-бомба и быстрое возрождение",
+        title = "Medic",
+        subtitle = "Дробовики и ПП · Средняя защита, био-поле, крио-бомба и реанимация",
         accentColor = Color(0xFF2EE59D),
-        maxHp = 110,
-        baseSpeed = 225f,
-        armorBonus = 0.04f,
-        reloadSpeedMul = 1.05f,
-        damageMul = 1.00f,
+        maxHp = 125,
+        baseSpeed = 224f,
+        armorBonus = 0.10f,
+        reloadSpeedMul = 1.06f,
+        damageMul = 1.02f,
         activeSkillName = "Био-поле лечения",
         activeSkillDesc = "Поле 110px: +12 HP/с союзникам, очищение яда, 18 DPS врагам (5с)",
         activeSkillCd = 16f,
         activeSkillDuration = 5f,
         tacticalSkillName = "Крио-бомба",
         tacticalSkillDesc = "Замедляет врагов на 55% и снимает броню в 140px (4с)",
-        tacticalSkillCd = 12f
+        tacticalSkillCd = 12f,
+        tacticalSkillDuration = 0f
     ),
     HEAVY(
-        title = "Тяжеловес",
-        subtitle = "Броня джаггернаута, энергощит и боевая турель",
-        accentColor = Color(0xFF38BDF8),
-        maxHp = 165,
-        baseSpeed = 185f,
-        armorBonus = 0.18f,
+        title = "Tank",
+        subtitle = "Пулемёты и гранатомёты · Высокая защита, Бастион-щит и турель",
+        accentColor = Color(0xFFFFD60A),
+        maxHp = 175,
+        baseSpeed = 186f,
+        armorBonus = 0.22f,
         reloadSpeedMul = 0.92f,
-        damageMul = 1.05f,
+        damageMul = 1.06f,
         activeSkillName = "Бастион-щит",
         activeSkillDesc = "+75 щита, 50% сопротивление, антиотбрасывание, +25% тяж. урон (6с)",
         activeSkillCd = 15f,
         activeSkillDuration = 6f,
         tacticalSkillName = "Автотурель",
         tacticalSkillDesc = "Автоматическая турель на 10с с быстрым трассирующим огнём",
-        tacticalSkillCd = 18f
+        tacticalSkillCd = 18f,
+        tacticalSkillDuration = 0f
     );
+
+    val baseEffectiveHp: Float
+        get() = maxHp / (1f - armorBonus).coerceAtLeast(0.22f)
+
+    val specializationSummary: String
+        get() = when (this) {
+            ASSAULT -> "Винтовки · Снайперки · Импульс · Пистолеты"
+            MEDIC -> "Дробовики · ПП"
+            HEAVY -> "Пулемёты · Гранатомёты"
+        }
 
     companion object {
         fun fromName(name: String?): ZombieClass =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: ASSAULT
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+                ?: entries.firstOrNull { it.title.equals(name, ignoreCase = true) }
+                ?: ASSAULT
     }
 }
 
@@ -111,25 +132,30 @@ fun zombieClassSkillNodes(cls: ZombieClass): List<ZombieSkillNodeInfo> = listOf(
         ZombieClass.HEAVY -> ZombieSkillNodeInfo(0, "Тяжёлый корпус", "+4% брони и +10 макс. HP за ранг")
     },
     when (cls) {
-        ZombieClass.ASSAULT -> ZombieSkillNodeInfo(1, "Стим-инъектор", "Автохил +15% HP при <25% HP (КД 35с) и +урон гранаты")
+        ZombieClass.ASSAULT -> ZombieSkillNodeInfo(1, "Бронебойный заряд", "Автохил +15% HP при <25% HP (КД 35с) и +6% урона ББ-пуль за ранг")
         ZombieClass.MEDIC -> ZombieSkillNodeInfo(1, "Полевой триаж", "+40% скорость возрождения (+35 щита) и усиление крио")
-        ZombieClass.HEAVY -> ZombieSkillNodeInfo(1, "Контузия", "Взрывы и дробовики оглушают на 0.6с; +урон турели")
+        ZombieClass.HEAVY -> ZombieSkillNodeInfo(1, "Контузия", "Взрывы и пулемёты оглушают на 0.6с; +урон турели")
     },
     ZombieSkillNodeInfo(2, "Живучесть и шаг", "+8 макс. HP, +2% брони и +2% скорости за ранг"),
     ZombieSkillNodeInfo(3, "Оружейная школа", "+4% перезарядки, +3% крита и -5% КД навыков за ранг")
 )
 
-// ==================== Оружие, редкость и броня ====================
+// ==================== Оружие, редкость, кейсы и броня ====================
 
-enum class ZombieWeaponCategory(val title: String) {
-    PISTOL("Пистолет"),
-    SMG("Пистолет-пулемёт"),
-    SHOTGUN("Дробовик"),
-    ASSAULT_RIFLE("Штурмовая"),
-    LMG("Пулемёт"),
-    SNIPER("Снайперская"),
-    PLASMA("Плазма"),
-    LAUNCHER("Гранатомёт")
+enum class ZombieWeaponCategory(
+    val title: String,
+    val allowedClasses: Set<ZombieClass>
+) {
+    PISTOL("Пистолет", setOf(ZombieClass.ASSAULT)),
+    SMG("Пистолет-пулемёт", setOf(ZombieClass.MEDIC)),
+    SHOTGUN("Дробовик", setOf(ZombieClass.MEDIC)),
+    ASSAULT_RIFLE("Винтовка", setOf(ZombieClass.ASSAULT)),
+    LMG("Пулемёт", setOf(ZombieClass.HEAVY)),
+    SNIPER("Снайперская", setOf(ZombieClass.ASSAULT)),
+    PLASMA("Импульс", setOf(ZombieClass.ASSAULT)),
+    LAUNCHER("Гранатомёт", setOf(ZombieClass.HEAVY));
+
+    fun isCompatibleWith(cls: ZombieClass): Boolean = cls in allowedClasses
 }
 
 enum class ZombieItemTier(
@@ -137,11 +163,13 @@ enum class ZombieItemTier(
     val badge: String,
     val statMul: Float,
     val color: Color,
-    val upgradeCostCredits: Int
+    val upgradeCostCredits: Int,
+    val upgradeCostMaterials: Int,
+    val dismantleMaterials: Int
 ) {
-    STANDARD("Standard", "STD", 1.00f, Color(0xFF94A3B8), 0),
-    RED("RED", "RED", 1.20f, Color(0xFFEF4444), 1600),
-    BLACK("BLACK", "BLK", 1.45f, Color(0xFF38BDF8), 3800);
+    STANDARD("Стандарт", "STD", 1.00f, Color(0xFF94A3B8), 0, 0, 15),
+    RED("Алый", "RED", 1.20f, Color(0xFFEF4444), 750, 40, 35),
+    BLACK("Обсидиан", "BLK", 1.45f, Color(0xFF38BDF8), 1800, 100, 75);
 
     fun nextTier(): ZombieItemTier? = when (this) {
         STANDARD -> RED
@@ -172,7 +200,10 @@ enum class ZombieSoundEvent(val sfxResName: String) {
     WAVE_CLEAR("zs_sfx_wave_clear"),
     LEVEL_UP("zs_sfx_level_up"),
     REVIVE("zs_sfx_revive"),
-    GAME_OVER("zs_sfx_game_over");
+    GAME_OVER("zs_sfx_game_over"),
+    EXPLOSION("zs_sfx_explosion"),
+    DISMEMBER("zs_sfx_dismember"),
+    SHIELD_RICOCHET("zs_sfx_shield_ricochet");
 
     val isShot: Boolean
         get() = this == SHOT_PISTOL || this == SHOT_SHOTGUN || this == SHOT_RIFLE ||
@@ -201,131 +232,132 @@ enum class ZombieWeaponDef(
     val tracerColor: Color,
     val soundEvent: ZombieSoundEvent
 ) {
+    // ==================== ШТУРМОВИК: Пистолеты, Винтовки, Снайперские, Импульс ====================
     HVM_001_PISTOL(
-        title = "HVM-001 Pistol",
-        shortTitle = "HVM-001",
+        title = "Пистолет «Сокол-9»",
+        shortTitle = "Сокол-9",
         category = ZombieWeaponCategory.PISTOL,
         unlockCost = 0,
         fireIntervalSec = 0.24f,
-        baseDamage = 34f,
-        bulletSpeed = 820f,
+        baseDamage = 36f,
+        bulletSpeed = 840f,
         pellets = 1,
-        spreadRad = 0.03f,
+        spreadRad = 0.025f,
         knockback = 95f,
         basePierce = 0,
-        magSize = 12,
+        magSize = 14,
         reserveMax = -1,
-        reloadSec = 0.95f,
-        critChance = 0.08f,
+        reloadSec = 0.92f,
+        critChance = 0.10f,
         blastRadius = 0f,
         isPlasmaBurn = false,
-        moveSpeedMul = 1.00f,
+        moveSpeedMul = 1.02f,
         tracerColor = Color(0xFFFFE066),
         soundEvent = ZombieSoundEvent.SHOT_PISTOL
     ),
-    MP5_KRAKEN(
-        title = "MP5 Kraken",
-        shortTitle = "Kraken",
-        category = ZombieWeaponCategory.SMG,
-        unlockCost = 450,
-        fireIntervalSec = 0.075f,
-        baseDamage = 22f,
-        bulletSpeed = 880f,
+    MAGNUM_REVOLVER(
+        title = "Револьвер «Молот-44»",
+        shortTitle = "Молот-44",
+        category = ZombieWeaponCategory.PISTOL,
+        unlockCost = 0,
+        fireIntervalSec = 0.44f,
+        baseDamage = 84f,
+        bulletSpeed = 980f,
         pellets = 1,
-        spreadRad = 0.08f,
-        knockback = 45f,
-        basePierce = 0,
-        magSize = 36,
-        reserveMax = 216,
-        reloadSec = 1.30f,
-        critChance = 0.07f,
+        spreadRad = 0.016f,
+        knockback = 170f,
+        basePierce = 1,
+        magSize = 6,
+        reserveMax = 66,
+        reloadSec = 1.35f,
+        critChance = 0.24f,
         blastRadius = 0f,
         isPlasmaBurn = false,
-        moveSpeedMul = 1.04f,
-        tracerColor = Color(0xFF7DD3FC),
-        soundEvent = ZombieSoundEvent.SHOT_RIFLE
-    ),
-    STRIPPER_SHOTGUN(
-        title = "Stripper Shotgun",
-        shortTitle = "Stripper",
-        category = ZombieWeaponCategory.SHOTGUN,
-        unlockCost = 650,
-        fireIntervalSec = 0.60f,
-        baseDamage = 26f,
-        bulletSpeed = 720f,
-        pellets = 6,
-        spreadRad = 0.32f,
-        knockback = 220f,
-        basePierce = 0,
-        magSize = 8,
-        reserveMax = 64,
-        reloadSec = 1.60f,
-        critChance = 0.06f,
-        blastRadius = 0f,
-        isPlasmaBurn = false,
-        moveSpeedMul = 0.97f,
-        tracerColor = Color(0xFFFF9F1C),
-        soundEvent = ZombieSoundEvent.SHOT_SHOTGUN
+        moveSpeedMul = 1.00f,
+        tracerColor = Color(0xFFFFB703),
+        soundEvent = ZombieSoundEvent.SHOT_PISTOL
     ),
     MIXMASTER_AR(
-        title = "Mixmaster AR",
-        shortTitle = "Mixmaster",
+        title = "Винтовка «Корсар-7»",
+        shortTitle = "Корсар-7",
         category = ZombieWeaponCategory.ASSAULT_RIFLE,
-        unlockCost = 950,
+        unlockCost = 0,
         fireIntervalSec = 0.10f,
-        baseDamage = 31f,
-        bulletSpeed = 920f,
+        baseDamage = 32f,
+        bulletSpeed = 940f,
         pellets = 1,
-        spreadRad = 0.055f,
-        knockback = 70f,
+        spreadRad = 0.048f,
+        knockback = 72f,
         basePierce = 1,
         magSize = 32,
-        reserveMax = 192,
-        reloadSec = 1.45f,
-        critChance = 0.10f,
+        reserveMax = 224,
+        reloadSec = 1.40f,
+        critChance = 0.11f,
         blastRadius = 0f,
         isPlasmaBurn = false,
         moveSpeedMul = 0.98f,
         tracerColor = Color(0xFF4CC9F0),
         soundEvent = ZombieSoundEvent.SHOT_RIFLE
     ),
-    HOTSPOT_LMG(
-        title = "Hotspot LMG",
-        shortTitle = "Hotspot",
-        category = ZombieWeaponCategory.LMG,
-        unlockCost = 1400,
-        fireIntervalSec = 0.085f,
-        baseDamage = 29f,
-        bulletSpeed = 900f,
+    VALKYRIE_CARBINE(
+        title = "Карабин «Искра-М»",
+        shortTitle = "Искра-М",
+        category = ZombieWeaponCategory.ASSAULT_RIFLE,
+        unlockCost = 0,
+        fireIntervalSec = 0.082f,
+        baseDamage = 26f,
+        bulletSpeed = 910f,
         pellets = 1,
-        spreadRad = 0.095f,
-        knockback = 80f,
-        basePierce = 1,
-        magSize = 75,
-        reserveMax = 300,
-        reloadSec = 2.40f,
-        critChance = 0.08f,
+        spreadRad = 0.058f,
+        knockback = 58f,
+        basePierce = 0,
+        magSize = 38,
+        reserveMax = 266,
+        reloadSec = 1.18f,
+        critChance = 0.09f,
         blastRadius = 0f,
         isPlasmaBurn = false,
-        moveSpeedMul = 0.88f,
-        tracerColor = Color(0xFFFBBF24),
+        moveSpeedMul = 1.03f,
+        tracerColor = Color(0xFFFF6B6B),
+        soundEvent = ZombieSoundEvent.SHOT_RIFLE
+    ),
+    SPECTRE_DMR(
+        title = "Марксман «Беркут-12»",
+        shortTitle = "Беркут-12",
+        category = ZombieWeaponCategory.ASSAULT_RIFLE,
+        unlockCost = 0,
+        fireIntervalSec = 0.28f,
+        baseDamage = 78f,
+        bulletSpeed = 1140f,
+        pellets = 1,
+        spreadRad = 0.014f,
+        knockback = 130f,
+        basePierce = 2,
+        magSize = 14,
+        reserveMax = 112,
+        reloadSec = 1.48f,
+        critChance = 0.22f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.97f,
+        tracerColor = Color(0xFF38BDF8),
         soundEvent = ZombieSoundEvent.SHOT_RIFLE
     ),
     JUPITER_SNIPER(
-        title = "Jupiter Rail",
-        shortTitle = "Jupiter",
+        title = "Рельсотрон «Копьё-9»",
+        shortTitle = "Копьё-9",
         category = ZombieWeaponCategory.SNIPER,
-        unlockCost = 1800,
-        fireIntervalSec = 0.68f,
-        baseDamage = 145f,
-        bulletSpeed = 1280f,
+        unlockCost = 0,
+        fireIntervalSec = 0.66f,
+        baseDamage = 158f,
+        bulletSpeed = 1320f,
         pellets = 1,
-        spreadRad = 0.008f,
-        knockback = 180f,
+        spreadRad = 0.007f,
+        knockback = 185f,
         basePierce = 4,
         magSize = 6,
-        reserveMax = 42,
-        reloadSec = 1.80f,
+        reserveMax = 48,
+        reloadSec = 1.75f,
         critChance = 0.30f,
         blastRadius = 0f,
         isPlasmaBurn = false,
@@ -333,53 +365,279 @@ enum class ZombieWeaponDef(
         tracerColor = Color(0xFFA7F3D0),
         soundEvent = ZombieSoundEvent.SHOT_PISTOL
     ),
-    SHOCKFIELD_PLASMA(
-        title = "Shockfield Plasma",
-        shortTitle = "Shockfield",
-        category = ZombieWeaponCategory.PLASMA,
-        unlockCost = 2200,
-        fireIntervalSec = 0.26f,
-        baseDamage = 74f,
-        bulletSpeed = 960f,
+    FROSTLINE_AMR(
+        title = "Крупнокалибр «Гром-50»",
+        shortTitle = "Гром-50",
+        category = ZombieWeaponCategory.SNIPER,
+        unlockCost = 0,
+        fireIntervalSec = 0.94f,
+        baseDamage = 248f,
+        bulletSpeed = 1420f,
         pellets = 1,
-        spreadRad = 0.015f,
+        spreadRad = 0.005f,
+        knockback = 250f,
+        basePierce = 6,
+        magSize = 4,
+        reserveMax = 32,
+        reloadSec = 2.05f,
+        critChance = 0.36f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.90f,
+        tracerColor = Color(0xFFFDE047),
+        soundEvent = ZombieSoundEvent.SHOT_ROCKET
+    ),
+    SHOCKFIELD_PLASMA(
+        title = "Импульс «Кварц-3»",
+        shortTitle = "Кварц-3",
+        category = ZombieWeaponCategory.PLASMA,
+        unlockCost = 0,
+        fireIntervalSec = 0.25f,
+        baseDamage = 78f,
+        bulletSpeed = 980f,
+        pellets = 1,
+        spreadRad = 0.014f,
         knockback = 135f,
         basePierce = 3,
         magSize = 22,
-        reserveMax = 110,
-        reloadSec = 1.55f,
-        critChance = 0.12f,
+        reserveMax = 132,
+        reloadSec = 1.52f,
+        critChance = 0.14f,
         blastRadius = 0f,
         isPlasmaBurn = true,
         moveSpeedMul = 0.96f,
         tracerColor = Color(0xFFE040FB),
         soundEvent = ZombieSoundEvent.SHOT_PLASMA
     ),
+
+    // ==================== МЕДИК: Дробовики и ПП ====================
+    STRIPPER_SHOTGUN(
+        title = "Помпа «Заслон-12»",
+        shortTitle = "Заслон-12",
+        category = ZombieWeaponCategory.SHOTGUN,
+        unlockCost = 0,
+        fireIntervalSec = 0.56f,
+        baseDamage = 27f,
+        bulletSpeed = 740f,
+        pellets = 6,
+        spreadRad = 0.30f,
+        knockback = 225f,
+        basePierce = 0,
+        magSize = 8,
+        reserveMax = 72,
+        reloadSec = 1.55f,
+        critChance = 0.07f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.98f,
+        tracerColor = Color(0xFFFF9F1C),
+        soundEvent = ZombieSoundEvent.SHOT_SHOTGUN
+    ),
+    SCALPEL_FLECHETTE(
+        title = "Флешетт «Скальпель-F»",
+        shortTitle = "Скальпель",
+        category = ZombieWeaponCategory.SHOTGUN,
+        unlockCost = 0,
+        fireIntervalSec = 0.34f,
+        baseDamage = 20f,
+        bulletSpeed = 860f,
+        pellets = 5,
+        spreadRad = 0.16f,
+        knockback = 145f,
+        basePierce = 1,
+        magSize = 12,
+        reserveMax = 96,
+        reloadSec = 1.48f,
+        critChance = 0.11f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 1.00f,
+        tracerColor = Color(0xFF34D399),
+        soundEvent = ZombieSoundEvent.SHOT_SHOTGUN
+    ),
+    BASTION_DOUBLE_BARREL(
+        title = "Обрез «Дуплет-М»",
+        shortTitle = "Дуплет-М",
+        category = ZombieWeaponCategory.SHOTGUN,
+        unlockCost = 0,
+        fireIntervalSec = 0.40f,
+        baseDamage = 35f,
+        bulletSpeed = 720f,
+        pellets = 8,
+        spreadRad = 0.36f,
+        knockback = 290f,
+        basePierce = 0,
+        magSize = 2,
+        reserveMax = 54,
+        reloadSec = 1.12f,
+        critChance = 0.09f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 1.03f,
+        tracerColor = Color(0xFFFB7185),
+        soundEvent = ZombieSoundEvent.SHOT_SHOTGUN
+    ),
+    MP5_KRAKEN(
+        title = "ПП «Шершень-9»",
+        shortTitle = "Шершень-9",
+        category = ZombieWeaponCategory.SMG,
+        unlockCost = 0,
+        fireIntervalSec = 0.075f,
+        baseDamage = 23f,
+        bulletSpeed = 890f,
+        pellets = 1,
+        spreadRad = 0.075f,
+        knockback = 48f,
+        basePierce = 0,
+        magSize = 36,
+        reserveMax = 252,
+        reloadSec = 1.25f,
+        critChance = 0.08f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 1.05f,
+        tracerColor = Color(0xFF7DD3FC),
+        soundEvent = ZombieSoundEvent.SHOT_RIFLE
+    ),
+    PULSE_VECTOR_SMG(
+        title = "ПП «Вихрь-К»",
+        shortTitle = "Вихрь-К",
+        category = ZombieWeaponCategory.SMG,
+        unlockCost = 0,
+        fireIntervalSec = 0.056f,
+        baseDamage = 19f,
+        bulletSpeed = 900f,
+        pellets = 1,
+        spreadRad = 0.095f,
+        knockback = 38f,
+        basePierce = 0,
+        magSize = 48,
+        reserveMax = 336,
+        reloadSec = 1.18f,
+        critChance = 0.10f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 1.06f,
+        tracerColor = Color(0xFF2EE59D),
+        soundEvent = ZombieSoundEvent.SHOT_RIFLE
+    ),
+
+    // ==================== ТЯЖЕЛОВЕС: Пулемёты и Гранатомёты ====================
+    HOTSPOT_LMG(
+        title = "Пулемёт «Молот-74»",
+        shortTitle = "Молот-74",
+        category = ZombieWeaponCategory.LMG,
+        unlockCost = 0,
+        fireIntervalSec = 0.085f,
+        baseDamage = 31f,
+        bulletSpeed = 910f,
+        pellets = 1,
+        spreadRad = 0.088f,
+        knockback = 85f,
+        basePierce = 1,
+        magSize = 75,
+        reserveMax = 375,
+        reloadSec = 2.35f,
+        critChance = 0.08f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.90f,
+        tracerColor = Color(0xFFFBBF24),
+        soundEvent = ZombieSoundEvent.SHOT_RIFLE
+    ),
+    ROTARY_MINIGUN(
+        title = "Ротор «Вулкан-6»",
+        shortTitle = "Вулкан-6",
+        category = ZombieWeaponCategory.LMG,
+        unlockCost = 0,
+        fireIntervalSec = 0.052f,
+        baseDamage = 21f,
+        bulletSpeed = 940f,
+        pellets = 1,
+        spreadRad = 0.115f,
+        knockback = 62f,
+        basePierce = 1,
+        magSize = 130,
+        reserveMax = 520,
+        reloadSec = 2.75f,
+        critChance = 0.07f,
+        blastRadius = 0f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.84f,
+        tracerColor = Color(0xFFF97316),
+        soundEvent = ZombieSoundEvent.SHOT_RIFLE
+    ),
+    HEAVY_AUTOCANNON(
+        title = "Автопушка «Бульдог-30»",
+        shortTitle = "Бульдог-30",
+        category = ZombieWeaponCategory.LMG,
+        unlockCost = 0,
+        fireIntervalSec = 0.28f,
+        baseDamage = 88f,
+        bulletSpeed = 860f,
+        pellets = 1,
+        spreadRad = 0.035f,
+        knockback = 175f,
+        basePierce = 2,
+        magSize = 28,
+        reserveMax = 168,
+        reloadSec = 2.15f,
+        critChance = 0.12f,
+        blastRadius = 40f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.87f,
+        tracerColor = Color(0xFFFDE047),
+        soundEvent = ZombieSoundEvent.SHOT_SHOTGUN
+    ),
     GIGAVOLT_LAUNCHER(
-        title = "Gigavolt Launcher",
-        shortTitle = "Gigavolt",
+        title = "Ракетница «Залп-4»",
+        shortTitle = "Залп-4",
         category = ZombieWeaponCategory.LAUNCHER,
-        unlockCost = 2800,
-        fireIntervalSec = 0.85f,
-        baseDamage = 180f,
-        bulletSpeed = 680f,
+        unlockCost = 0,
+        fireIntervalSec = 0.84f,
+        baseDamage = 190f,
+        bulletSpeed = 700f,
         pellets = 1,
         spreadRad = 0.01f,
-        knockback = 260f,
+        knockback = 265f,
         basePierce = 0,
         magSize = 4,
-        reserveMax = 24,
-        reloadSec = 2.20f,
+        reserveMax = 28,
+        reloadSec = 2.15f,
         critChance = 0.10f,
-        blastRadius = 95f,
+        blastRadius = 98f,
         isPlasmaBurn = false,
         moveSpeedMul = 0.90f,
         tracerColor = Color(0xFFFF5252),
+        soundEvent = ZombieSoundEvent.SHOT_ROCKET
+    ),
+    ROTARY_GRENADE_LAUNCHER(
+        title = "Гранатомёт «Град-6»",
+        shortTitle = "Град-6",
+        category = ZombieWeaponCategory.LAUNCHER,
+        unlockCost = 0,
+        fireIntervalSec = 0.48f,
+        baseDamage = 114f,
+        bulletSpeed = 660f,
+        pellets = 1,
+        spreadRad = 0.028f,
+        knockback = 215f,
+        basePierce = 0,
+        magSize = 6,
+        reserveMax = 42,
+        reloadSec = 1.85f,
+        critChance = 0.09f,
+        blastRadius = 76f,
+        isPlasmaBurn = false,
+        moveSpeedMul = 0.92f,
+        tracerColor = Color(0xFFFB923C),
         soundEvent = ZombieSoundEvent.SHOT_ROCKET
     );
 
     val isHeavyOrExplosive: Boolean
         get() = category == ZombieWeaponCategory.LMG || category == ZombieWeaponCategory.LAUNCHER || category == ZombieWeaponCategory.SHOTGUN
+
+    fun isCompatibleWith(cls: ZombieClass): Boolean = category.isCompatibleWith(cls)
 
     fun effectiveDamage(tier: ZombieItemTier, level: Int): Float {
         val lvl = level.coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)
@@ -413,12 +671,28 @@ enum class ZombieWeaponDef(
         return max(magSize, (magSize * tierCap * (1f + steps * 0.10f)).roundToInt())
     }
 
+    fun effectiveDps(tier: ZombieItemTier, level: Int): Float =
+        (effectiveDamage(tier, level) * pellets) / effectiveFireInterval(tier, level).coerceAtLeast(0.03f)
+
     fun upgradeCost(currentLevel: Int): Int =
-        140 + currentLevel * 120 + currentLevel * currentLevel * 28
+        90 + currentLevel * 85 + currentLevel * currentLevel * 18
 
     companion object {
+        fun forClass(cls: ZombieClass): List<ZombieWeaponDef> =
+            entries.filter { it.isCompatibleWith(cls) }
+
+        fun starterPoolFor(cls: ZombieClass): List<ZombieWeaponDef> = when (cls) {
+            ZombieClass.ASSAULT -> listOf(VALKYRIE_CARBINE, MIXMASTER_AR, HVM_001_PISTOL)
+            ZombieClass.MEDIC -> listOf(STRIPPER_SHOTGUN, MP5_KRAKEN, SCALPEL_FLECHETTE)
+            ZombieClass.HEAVY -> listOf(HOTSPOT_LMG, ROTARY_GRENADE_LAUNCHER, HEAVY_AUTOCANNON)
+        }
+
+        fun fromNameOrNull(name: String?): ZombieWeaponDef? =
+            if (name.isNullOrBlank()) null
+            else entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+
         fun fromName(name: String?): ZombieWeaponDef =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: HVM_001_PISTOL
+            fromNameOrNull(name) ?: HVM_001_PISTOL
     }
 }
 
@@ -443,21 +717,21 @@ enum class ZombieArmorDef(
     val speedBonus: Float = 0f,
     val dashCdReduction: Float = 0f
 ) {
-    HVM_HELMET("HVM Шлем", ZombieArmorSlot.HELMET, ZombieItemTier.STANDARD, 0, critBonus = 0.03f, radarRangeBonus = 40f),
-    GRAPHENE_VISOR("Графеновый визор", ZombieArmorSlot.HELMET, ZombieItemTier.RED, 750, critBonus = 0.07f, radarRangeBonus = 95f),
-    DRAGONFLY_HELM("Шлем «Стрекоза»", ZombieArmorSlot.HELMET, ZombieItemTier.BLACK, 1900, critBonus = 0.12f, radarRangeBonus = 160f),
+    HVM_HELMET("Шлем «Разведчик»", ZombieArmorSlot.HELMET, ZombieItemTier.STANDARD, 0, critBonus = 0.03f, radarRangeBonus = 40f),
+    GRAPHENE_VISOR("Визор «Агат-Р»", ZombieArmorSlot.HELMET, ZombieItemTier.RED, 0, critBonus = 0.07f, radarRangeBonus = 95f),
+    DRAGONFLY_HELM("Шлем «Стрекоза-X»", ZombieArmorSlot.HELMET, ZombieItemTier.BLACK, 0, critBonus = 0.12f, radarRangeBonus = 160f),
 
-    HVM_VEST("HVM Броня", ZombieArmorSlot.VEST, ZombieItemTier.STANDARD, 0, armorResistBonus = 0.06f, maxHpBonus = 15),
-    RUBICON_RIG("Жилет «Рубикон»", ZombieArmorSlot.VEST, ZombieItemTier.RED, 900, armorResistBonus = 0.12f, maxHpBonus = 36),
-    TITAN_PLATE("Плита «Титан»", ZombieArmorSlot.VEST, ZombieItemTier.BLACK, 2300, armorResistBonus = 0.20f, maxHpBonus = 68),
+    HVM_VEST("Жилет «Контур»", ZombieArmorSlot.VEST, ZombieItemTier.STANDARD, 0, armorResistBonus = 0.06f, maxHpBonus = 15),
+    RUBICON_RIG("Кираса «Рубикон»", ZombieArmorSlot.VEST, ZombieItemTier.RED, 0, armorResistBonus = 0.12f, maxHpBonus = 36),
+    TITAN_PLATE("Плита «Монолит»", ZombieArmorSlot.VEST, ZombieItemTier.BLACK, 0, armorResistBonus = 0.20f, maxHpBonus = 68),
 
-    HVM_GLOVES("Тактические перчатки", ZombieArmorSlot.GLOVES, ZombieItemTier.STANDARD, 0, reloadBonus = 0.06f, fireRateBonus = 0.03f),
-    TITAN_GRIPS("Перчатки «Титан»", ZombieArmorSlot.GLOVES, ZombieItemTier.RED, 700, reloadBonus = 0.14f, fireRateBonus = 0.07f),
-    CERBERUS_GAUNTLETS("Краги «Цербер»", ZombieArmorSlot.GLOVES, ZombieItemTier.BLACK, 1850, reloadBonus = 0.24f, fireRateBonus = 0.12f),
+    HVM_GLOVES("Перчатки «Хват»", ZombieArmorSlot.GLOVES, ZombieItemTier.STANDARD, 0, reloadBonus = 0.06f, fireRateBonus = 0.03f),
+    TITAN_GRIPS("Краги «Бастион»", ZombieArmorSlot.GLOVES, ZombieItemTier.RED, 0, reloadBonus = 0.14f, fireRateBonus = 0.07f),
+    CERBERUS_GAUNTLETS("Краги «Цербер-X»", ZombieArmorSlot.GLOVES, ZombieItemTier.BLACK, 0, reloadBonus = 0.24f, fireRateBonus = 0.12f),
 
-    HVM_BOOTS("Армейские берцы", ZombieArmorSlot.BOOTS, ZombieItemTier.STANDARD, 0, speedBonus = 0.04f, dashCdReduction = 0.05f),
-    VECTOR_GREAVES("Сапоги «Вектор»", ZombieArmorSlot.BOOTS, ZombieItemTier.RED, 750, speedBonus = 0.10f, dashCdReduction = 0.14f),
-    SHADOW_BOOTS("Сапоги «Тень»", ZombieArmorSlot.BOOTS, ZombieItemTier.BLACK, 1950, speedBonus = 0.17f, dashCdReduction = 0.24f);
+    HVM_BOOTS("Берцы «Марш»", ZombieArmorSlot.BOOTS, ZombieItemTier.STANDARD, 0, speedBonus = 0.04f, dashCdReduction = 0.05f),
+    VECTOR_GREAVES("Поножи «Вектор»", ZombieArmorSlot.BOOTS, ZombieItemTier.RED, 0, speedBonus = 0.10f, dashCdReduction = 0.14f),
+    SHADOW_BOOTS("Сапоги «Призрак»", ZombieArmorSlot.BOOTS, ZombieItemTier.BLACK, 0, speedBonus = 0.17f, dashCdReduction = 0.24f);
 
     fun levelScale(level: Int): Float = 1f + (level.coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL) - 1) * 0.08f
 
@@ -470,7 +744,9 @@ enum class ZombieArmorDef(
     fun effectiveSpeedBonus(level: Int): Float = speedBonus * levelScale(level)
     fun effectiveDashReduction(level: Int): Float = (dashCdReduction * levelScale(level)).coerceAtMost(0.45f)
 
-    fun upgradeCost(currentLevel: Int): Int = 110 + currentLevel * 95 + currentLevel * currentLevel * 20
+    fun upgradeCost(currentLevel: Int): Int = 75 + currentLevel * 65 + currentLevel * currentLevel * 14
+
+    val dismantleMaterials: Int get() = tier.dismantleMaterials
 
     companion object {
         fun starterFor(slot: ZombieArmorSlot): ZombieArmorDef = when (slot) {
@@ -480,8 +756,12 @@ enum class ZombieArmorDef(
             ZombieArmorSlot.BOOTS -> HVM_BOOTS
         }
 
+        fun forTier(tier: ZombieItemTier): List<ZombieArmorDef> =
+            entries.filter { it.tier == tier }
+
         fun fromName(name: String?): ZombieArmorDef? =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            if (name.isNullOrBlank()) null
+            else entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
     }
 }
 
@@ -561,6 +841,12 @@ enum class ZombieDifficulty(
     HARD("Тяжело", 1.38f, 1.12f, 1.30f, 1.35f),
     NIGHTMARE("Кошмар", 1.85f, 1.24f, 1.65f, 1.80f);
 
+    val hitProtectionSec get() = when (this) {
+        NORMAL -> .55f
+        HARD -> .22f
+        NIGHTMARE -> .12f
+    }
+
     companion object {
         fun fromName(name: String?): ZombieDifficulty =
             entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: NORMAL
@@ -607,6 +893,8 @@ enum class ZombieLocation(
         floorSecondary = Color(0xFF1E222E),
         hazardHint = "Активируйте турели на площадках (F) для огневой поддержки"
     );
+
+    val blackout get() = this == VACCINE_SUBWAY || this == OUTPOST_7
 
     fun layout(): ZombieMapLayout = when (this) {
         OUTPOST_7 -> ZombieMapLayout(
@@ -748,13 +1036,13 @@ enum class ZombieKind(
     val xpReward: Int,
     val creditReward: Int
 ) {
-    SHAMBLER("Бродяга", radius = 16.5f, baseHp = 65f, baseSpeed = 78f, contactDamage = 12, scoreReward = 20, xpReward = 14, creditReward = 6),
-    RUNNER("Бегун", radius = 13.5f, baseHp = 42f, baseSpeed = 144f, contactDamage = 10, scoreReward = 30, xpReward = 18, creditReward = 8),
-    BLOATER("Толстяк", radius = 22.5f, baseHp = 155f, baseSpeed = 58f, contactDamage = 18, scoreReward = 55, xpReward = 30, creditReward = 14),
-    SPITTER("Плеватель", radius = 15.5f, baseHp = 58f, baseSpeed = 72f, contactDamage = 10, scoreReward = 40, xpReward = 24, creditReward = 11),
-    RIOT_SHIELD("Бронезомби", radius = 19.5f, baseHp = 185f, baseSpeed = 64f, contactDamage = 16, scoreReward = 65, xpReward = 36, creditReward = 16),
-    STALKER("Сталкер", radius = 15.0f, baseHp = 95f, baseSpeed = 126f, contactDamage = 17, scoreReward = 75, xpReward = 40, creditReward = 18),
-    NECRO_SPAWNER("Некромант", radius = 18.0f, baseHp = 140f, baseSpeed = 54f, contactDamage = 12, scoreReward = 90, xpReward = 48, creditReward = 22)
+    SHAMBLER("Бродяга", radius = 16.5f, baseHp = 65f, baseSpeed = 78f, contactDamage = 12, scoreReward = 20, xpReward = 14, creditReward = 2),
+    RUNNER("Бегун", radius = 13.5f, baseHp = 42f, baseSpeed = 144f, contactDamage = 10, scoreReward = 30, xpReward = 18, creditReward = 2),
+    BLOATER("Толстяк", radius = 22.5f, baseHp = 155f, baseSpeed = 58f, contactDamage = 18, scoreReward = 55, xpReward = 30, creditReward = 4),
+    SPITTER("Плеватель", radius = 15.5f, baseHp = 58f, baseSpeed = 72f, contactDamage = 10, scoreReward = 40, xpReward = 24, creditReward = 3),
+    RIOT_SHIELD("Бронезомби", radius = 19.5f, baseHp = 185f, baseSpeed = 64f, contactDamage = 16, scoreReward = 65, xpReward = 36, creditReward = 5),
+    STALKER("Сталкер", radius = 15.0f, baseHp = 95f, baseSpeed = 126f, contactDamage = 17, scoreReward = 75, xpReward = 40, creditReward = 5),
+    NECRO_SPAWNER("Некромант", radius = 18.0f, baseHp = 140f, baseSpeed = 54f, contactDamage = 12, scoreReward = 90, xpReward = 48, creditReward = 6)
 }
 
 enum class ZombieBossType(
@@ -770,6 +1058,19 @@ enum class ZombieBossType(
     val phase2Threshold: Float,
     val accentColor: Color
 ) {
+    SCAVENGER_BRUTE(
+        title = "Громила-падальщик",
+        subtitle = "Ослабленный вожак первой волны",
+        radius = 25f,
+        baseHp = 230f,
+        baseSpeed = 58f,
+        contactDamage = 14,
+        scoreReward = 180,
+        xpReward = 95,
+        creditReward = 25,
+        phase2Threshold = 0.45f,
+        accentColor = Color(0xFFF59E0B)
+    ),
     REGURGITATOR(
         title = "Пожиратель",
         subtitle = "Токсичный био-титан",
@@ -779,7 +1080,7 @@ enum class ZombieBossType(
         contactDamage = 26,
         scoreReward = 500,
         xpReward = 240,
-        creditReward = 150,
+        creditReward = 70,
         phase2Threshold = 0.50f,
         accentColor = Color(0xFF4ADE80)
     ),
@@ -792,7 +1093,7 @@ enum class ZombieBossType(
         contactDamage = 34,
         scoreReward = 750,
         xpReward = 360,
-        creditReward = 240,
+        creditReward = 110,
         phase2Threshold = 0.50f,
         accentColor = Color(0xFFF97316)
     ),
@@ -805,17 +1106,24 @@ enum class ZombieBossType(
         contactDamage = 38,
         scoreReward = 1100,
         xpReward = 520,
-        creditReward = 360,
+        creditReward = 160,
         phase2Threshold = 0.55f,
         accentColor = Color(0xFFF43F5E)
     );
 
+    val isMiniBoss: Boolean get() = this == SCAVENGER_BRUTE
+
     companion object {
         fun forWave(wave: Int): ZombieBossType = when {
+            wave == 1 -> SCAVENGER_BRUTE
             wave % 15 == 0 -> WICKER_APEX
             wave % 10 == 0 -> DEVASTATOR
             else -> REGURGITATOR
         }
+
+        fun fromNameOrNull(name: String?): ZombieBossType? =
+            if (name.isNullOrBlank()) null
+            else entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
     }
 }
 
@@ -846,6 +1154,7 @@ enum class ZombieAttackKind {
     STALKER_POUNCE,
     NECRO_SWIPE,
     NECRO_CAST,
+    BOSS_BRUTE_SLAM,
     BOSS_JAW_BITE,
     BOSS_SHOULDER_RAM,
     BOSS_REAPER_CLEAVE
@@ -856,9 +1165,128 @@ enum class ZombiePickupKind(val label: String, val color: Color) {
     AMMO_CRATE("+Боеприпасы", Color(0xFF4CC9F0)),
     SHIELD("+40 Щит", Color(0xFF38BDF8)),
     OVERDRIVE("2× Урон", Color(0xFFFFEA00)),
-    CREDITS_CACHE("+$45", Color(0xFFFBBF24)),
-    STRONGBOX("Сейф!", Color(0xFFE040FB))
+    CREDITS_CACHE("+$15", Color(0xFFFBBF24)),
+    STRONGBOX("+$30 Сейф", Color(0xFFE040FB))
 }
+
+// ==================== Персональные кейсы с боссов ====================
+
+enum class ZombieCaseTier(
+    val title: String,
+    val shortTitle: String,
+    val accentColor: Color,
+    val minItemTier: ZombieItemTier,
+    val redChance: Float,
+    val blackChance: Float,
+    val qualityHint: String
+) {
+    FIELD(
+        title = "Полевой кейс",
+        shortTitle = "Полевой",
+        accentColor = Color(0xFF94A3B8),
+        minItemTier = ZombieItemTier.STANDARD,
+        redChance = 0.16f,
+        blackChance = 0.00f,
+        qualityHint = "Стандарт · шанс RED 16%"
+    ),
+    TACTICAL(
+        title = "Тактический кейс",
+        shortTitle = "Тактический",
+        accentColor = Color(0xFF38BDF8),
+        minItemTier = ZombieItemTier.STANDARD,
+        redChance = 0.48f,
+        blackChance = 0.08f,
+        qualityHint = "Стандарт / RED 48% / BLK 8%"
+    ),
+    ASSAULT_VAULT(
+        title = "Штурмовой контейнер",
+        shortTitle = "Штурмовой",
+        accentColor = Color(0xFFEF4444),
+        minItemTier = ZombieItemTier.RED,
+        redChance = 0.74f,
+        blackChance = 0.26f,
+        qualityHint = "Гарант RED · шанс BLK 26%"
+    ),
+    OMEGA_CACHE(
+        title = "Контейнер «Омега»",
+        shortTitle = "Омега",
+        accentColor = Color(0xFFA855F7),
+        minItemTier = ZombieItemTier.BLACK,
+        redChance = 0.00f,
+        blackChance = 1.00f,
+        qualityHint = "Гарант Обсидиан (BLK)"
+    );
+
+    fun rollItemTier(rng: kotlin.random.Random): ZombieItemTier {
+        val r = rng.nextFloat()
+        return when {
+            r < blackChance -> ZombieItemTier.BLACK
+            r < blackChance + redChance -> ZombieItemTier.RED
+            else -> minItemTier
+        }
+    }
+
+    companion object {
+        fun forBoss(bossType: ZombieBossType, wave: Int, difficulty: ZombieDifficulty): ZombieCaseTier = when (bossType) {
+            ZombieBossType.SCAVENGER_BRUTE -> when (difficulty) {
+                ZombieDifficulty.NIGHTMARE -> TACTICAL
+                else -> FIELD
+            }
+            ZombieBossType.REGURGITATOR -> when {
+                difficulty == ZombieDifficulty.NIGHTMARE || (difficulty == ZombieDifficulty.HARD && wave >= 10) -> ASSAULT_VAULT
+                else -> TACTICAL
+            }
+            ZombieBossType.DEVASTATOR -> when {
+                difficulty == ZombieDifficulty.NIGHTMARE || wave >= 20 -> OMEGA_CACHE
+                else -> ASSAULT_VAULT
+            }
+            ZombieBossType.WICKER_APEX -> OMEGA_CACHE
+        }
+
+        fun fromName(name: String?): ZombieCaseTier =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: FIELD
+    }
+}
+
+data class ZombieLootCase(
+    val id: String,
+    val tier: ZombieCaseTier,
+    val sourceBoss: ZombieBossType?,
+    val wave: Int,
+    val earnedAtMs: Long = 0L
+)
+
+sealed interface ZombieCaseDropItem {
+    val tier: ZombieItemTier
+    val title: String
+
+    data class Weapon(
+        val weapon: ZombieWeaponDef,
+        override val tier: ZombieItemTier
+    ) : ZombieCaseDropItem {
+        override val title: String get() = weapon.title
+    }
+
+    data class Armor(
+        val armor: ZombieArmorDef
+    ) : ZombieCaseDropItem {
+        override val tier: ZombieItemTier get() = armor.tier
+        override val title: String get() = armor.title
+    }
+}
+
+data class ZombieCaseOpenResult(
+    val caseId: String,
+    val caseTier: ZombieCaseTier,
+    val item: ZombieCaseDropItem,
+    val isNewUnlock: Boolean,
+    val isTierUpgrade: Boolean,
+    val previousTier: ZombieItemTier?,
+    val isDuplicate: Boolean,
+    val isCompatibleWithSelectedClass: Boolean,
+    val starterGuaranteed: Boolean,
+    val dismantleMaterials: Int
+)
 
 enum class ZombieGameStatus {
     READY,
@@ -878,23 +1306,33 @@ enum class ZombieScreenTab {
 
 // ==================== Профиль игрока, лоадаут и хранилище ====================
 
+private const val ZOMBIE_PROFILE_SCHEMA_VERSION = 3
+private const val MAX_CLAIMED_CASE_GRANT_IDS = 256
+
 data class ZombieLoadout(
     val selectedClass: ZombieClass = ZombieClass.ASSAULT,
-    val equippedWeapons: List<ZombieWeaponDef> = listOf(
-        ZombieWeaponDef.HVM_001_PISTOL,
-        ZombieWeaponDef.HVM_001_PISTOL,
-        ZombieWeaponDef.HVM_001_PISTOL
-    ),
+    val equippedWeapons: List<ZombieWeaponDef?> = listOf(null, null, null),
     val weaponTiers: Map<ZombieWeaponDef, ZombieItemTier> = emptyMap(),
     val weaponLevels: Map<ZombieWeaponDef, Int> = emptyMap(),
-    val equippedArmor: Map<ZombieArmorSlot, ZombieArmorDef> = ZombieArmorSlot.entries.associateWith { ZombieArmorDef.starterFor(it) },
+    val equippedArmor: Map<ZombieArmorSlot, ZombieArmorDef> = emptyMap(),
     val armorLevels: Map<ZombieArmorDef, Int> = emptyMap(),
-    val skillRanks: IntArray = IntArray(4)
+    val skillRanks: IntArray = IntArray(4),
+    val needsStarter: Boolean = equippedWeapons.all { it == null }
 ) {
     fun tierOf(weapon: ZombieWeaponDef): ZombieItemTier = weaponTiers[weapon] ?: ZombieItemTier.STANDARD
     fun weaponLevelOf(weapon: ZombieWeaponDef): Int = (weaponLevels[weapon] ?: 1).coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)
     fun armorLevelOf(armor: ZombieArmorDef): Int = (armorLevels[armor] ?: 1).coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)
     fun skillRank(nodeIndex: Int): Int = skillRanks.getOrElse(nodeIndex) { 0 }.coerceIn(0, ZOMBIE_MAX_SKILL_RANK)
+
+    fun normalizedForClass(): ZombieLoadout {
+        val seen = HashSet<ZombieWeaponDef>(3)
+        val cleanSlots = List(3) { idx ->
+            val w = equippedWeapons.getOrNull(idx)
+            if (w != null && w.isCompatibleWith(selectedClass) && seen.add(w)) w else null
+        }
+        val cleanArmor = equippedArmor.filter { (slot, piece) -> piece.slot == slot }
+        return copy(equippedWeapons = cleanSlots, equippedArmor = cleanArmor)
+    }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -905,7 +1343,7 @@ data class ZombieLoadout(
             weaponLevels == other.weaponLevels &&
             equippedArmor == other.equippedArmor &&
             armorLevels == other.armorLevels &&
-            skillRanks.contentEquals(other.skillRanks)
+            needsStarter == other.needsStarter && skillRanks.contentEquals(other.skillRanks)
     }
 
     override fun hashCode(): Int {
@@ -929,6 +1367,7 @@ data class ZombieStatBreakdown(
     val gearArmorPct: Int,
     val skillArmorPct: Int,
     val totalArmorPct: Int,
+    val effectiveHp: Int,
     val baseSpeed: Int,
     val totalSpeed: Int,
     val critBonusPct: Int
@@ -936,7 +1375,8 @@ data class ZombieStatBreakdown(
 
 data class ZombiePlayerProfile(
     val playerName: String = "",
-    val credits: Int = 350,
+    val credits: Int = 0,
+    val materials: Int = 0,
     val xp: Int = 0,
     val level: Int = 1,
     val skillPoints: Int = 1,
@@ -944,23 +1384,23 @@ data class ZombiePlayerProfile(
     val selectedLocation: ZombieLocation = ZombieLocation.OUTPOST_7,
     val selectedDifficulty: ZombieDifficulty = ZombieDifficulty.NORMAL,
     val classSkillRanks: Map<ZombieClass, List<Int>> = ZombieClass.entries.associateWith { listOf(0, 0, 0, 0) },
-    val unlockedWeapons: Set<ZombieWeaponDef> = setOf(ZombieWeaponDef.HVM_001_PISTOL),
-    val weaponTiers: Map<ZombieWeaponDef, ZombieItemTier> = mapOf(ZombieWeaponDef.HVM_001_PISTOL to ZombieItemTier.STANDARD),
-    val weaponLevels: Map<ZombieWeaponDef, Int> = mapOf(ZombieWeaponDef.HVM_001_PISTOL to 1),
-    val equippedWeapons: List<ZombieWeaponDef> = listOf(
-        ZombieWeaponDef.HVM_001_PISTOL,
-        ZombieWeaponDef.HVM_001_PISTOL,
-        ZombieWeaponDef.HVM_001_PISTOL
-    ),
-    val unlockedArmors: Set<ZombieArmorDef> = ZombieArmorSlot.entries.map { ZombieArmorDef.starterFor(it) }.toSet(),
-    val armorLevels: Map<ZombieArmorDef, Int> = ZombieArmorSlot.entries.associate { ZombieArmorDef.starterFor(it) to 1 },
-    val equippedArmor: Map<ZombieArmorSlot, ZombieArmorDef> = ZombieArmorSlot.entries.associateWith { ZombieArmorDef.starterFor(it) },
+    val unlockedWeapons: Set<ZombieWeaponDef> = emptySet(),
+    val weaponTiers: Map<ZombieWeaponDef, ZombieItemTier> = emptyMap(),
+    val weaponLevels: Map<ZombieWeaponDef, Int> = emptyMap(),
+    val equippedWeapons: List<ZombieWeaponDef?> = listOf(null, null, null),
+    val unlockedArmors: Set<ZombieArmorDef> = emptySet(),
+    val armorLevels: Map<ZombieArmorDef, Int> = emptyMap(),
+    val equippedArmor: Map<ZombieArmorSlot, ZombieArmorDef> = emptyMap(),
+    val cases: List<ZombieLootCase> = emptyList(),
+    val claimedCaseGrantIds: List<String> = emptyList(),
+    val starterGuaranteeClasses: Set<ZombieClass> = emptySet(),
     val bestScore: Int = 0,
     val bestWave: Int = 1,
     val totalKills: Int = 0,
     val audioEnabled: Boolean = true,
     val autoAimEnabled: Boolean = true,
-    val deathAnimationEnabled: Boolean = true
+    val deathAnimationEnabled: Boolean = true,
+    val cameraZoom: Float = ZOMBIE_CAMERA_ZOOM_DEFAULT
 ) {
     fun skillRanksFor(cls: ZombieClass): IntArray {
         val list = classSkillRanks[cls] ?: listOf(0, 0, 0, 0)
@@ -969,43 +1409,61 @@ data class ZombiePlayerProfile(
 
     fun toLoadout(cls: ZombieClass = selectedClass): ZombieLoadout = ZombieLoadout(
         selectedClass = cls,
-        equippedWeapons = normalizeEquippedSlots(equippedWeapons, unlockedWeapons),
+        equippedWeapons = normalizeEquippedSlots(equippedWeapons, unlockedWeapons, cls, autoFillCompatible = false),
         weaponTiers = weaponTiers,
         weaponLevels = weaponLevels,
-        equippedArmor = ZombieArmorSlot.entries.associateWith { slot ->
-            val piece = equippedArmor[slot]
-            if (piece != null && piece.slot == slot && piece in unlockedArmors) piece else ZombieArmorDef.starterFor(slot)
+        equippedArmor = buildMap {
+            for (slot in ZombieArmorSlot.entries) {
+                val piece = equippedArmor[slot]
+                if (piece != null && piece.slot == slot && piece in unlockedArmors) {
+                    put(slot, piece)
+                }
+            }
         },
         armorLevels = armorLevels,
-        skillRanks = skillRanksFor(cls)
+        skillRanks = skillRanksFor(cls),
+        needsStarter = needsStarterCase(cls)
+    )
+
+    fun needsStarterCase(cls: ZombieClass = selectedClass) =
+        cases.isEmpty() && cls !in starterGuaranteeClasses && !hasCompatibleWeapon(cls)
+
+    fun resetProgress() = ZombiePlayerProfile(
+        playerName = playerName, selectedClass = selectedClass, audioEnabled = audioEnabled,
+        autoAimEnabled = autoAimEnabled, deathAnimationEnabled = deathAnimationEnabled, cameraZoom = cameraZoom
     )
 
     fun weaponLevel(weapon: ZombieWeaponDef): Int = (weaponLevels[weapon] ?: 1).coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)
     fun weaponTier(weapon: ZombieWeaponDef): ZombieItemTier = weaponTiers[weapon] ?: ZombieItemTier.STANDARD
     fun armorLevel(armor: ZombieArmorDef): Int = (armorLevels[armor] ?: 1).coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)
 
+    fun primaryEquippedWeapon(cls: ZombieClass = selectedClass): ZombieWeaponDef? =
+        normalizeEquippedSlots(equippedWeapons, unlockedWeapons, cls, autoFillCompatible = false).firstOrNull { it != null }
+
+    fun hasCompatibleWeapon(cls: ZombieClass = selectedClass): Boolean =
+        unlockedWeapons.any { it.isCompatibleWith(cls) }
+
     fun computeStatBreakdown(cls: ZombieClass = selectedClass): ZombieStatBreakdown {
         val ranks = skillRanksFor(cls)
-        val vest = equippedArmor[ZombieArmorSlot.VEST] ?: ZombieArmorDef.HVM_VEST
-        val vestLvl = armorLevel(vest)
-        val helm = equippedArmor[ZombieArmorSlot.HELMET] ?: ZombieArmorDef.HVM_HELMET
-        val helmLvl = armorLevel(helm)
-        val boots = equippedArmor[ZombieArmorSlot.BOOTS] ?: ZombieArmorDef.HVM_BOOTS
-        val bootsLvl = armorLevel(boots)
+        val vest = equippedArmor[ZombieArmorSlot.VEST]?.takeIf { it in unlockedArmors && it.slot == ZombieArmorSlot.VEST }
+        val helm = equippedArmor[ZombieArmorSlot.HELMET]?.takeIf { it in unlockedArmors && it.slot == ZombieArmorSlot.HELMET }
+        val boots = equippedArmor[ZombieArmorSlot.BOOTS]?.takeIf { it in unlockedArmors && it.slot == ZombieArmorSlot.BOOTS }
 
-        val vestHp = vest.effectiveHpBonus(vestLvl)
+        val vestHp = vest?.effectiveHpBonus(armorLevel(vest)) ?: 0
         val skillHp = (if (cls == ZombieClass.HEAVY) ranks[0] * 10 else 0) + ranks[2] * 8
         val totalHp = (cls.maxHp + vestHp + skillHp).coerceAtLeast(60)
 
-        val vestArmorPct = (vest.effectiveArmor(vestLvl) * 100f).roundToInt()
-        val skillArmorPct = (((if (cls == ZombieClass.HEAVY) ranks[0] * 0.04f else 0f) + ranks[2] * 0.02f) * 100f).roundToInt()
-        val totalArmorPct = ((cls.armorBonus + vest.effectiveArmor(vestLvl) +
-            (if (cls == ZombieClass.HEAVY) ranks[0] * 0.04f else 0f) + ranks[2] * 0.02f)
-            .coerceIn(0f, 0.78f) * 100f).roundToInt()
+        val vestArmor = vest?.effectiveArmor(armorLevel(vest)) ?: 0f
+        val skillArmor = (if (cls == ZombieClass.HEAVY) ranks[0] * 0.04f else 0f) + ranks[2] * 0.02f
+        val totalArmorFrac = (cls.armorBonus + vestArmor + skillArmor).coerceIn(0f, 0.78f)
+        val vestArmorPct = (vestArmor * 100f).roundToInt()
+        val skillArmorPct = (skillArmor * 100f).roundToInt()
+        val totalArmorPct = (totalArmorFrac * 100f).roundToInt()
+        val effectiveHp = (totalHp / (1f - totalArmorFrac).coerceAtLeast(0.22f)).roundToInt()
 
-        val speedMul = 1f + boots.effectiveSpeedBonus(bootsLvl) + ranks[2] * 0.02f
+        val speedMul = 1f + (boots?.effectiveSpeedBonus(armorLevel(boots)) ?: 0f) + ranks[2] * 0.02f
         val totalSpeed = (cls.baseSpeed * speedMul).roundToInt()
-        val critBonusPct = ((helm.effectiveCrit(helmLvl) + ranks[3] * 0.03f) * 100f).roundToInt()
+        val critBonusPct = (((helm?.effectiveCrit(armorLevel(helm)) ?: 0f) + ranks[3] * 0.03f) * 100f).roundToInt()
 
         return ZombieStatBreakdown(
             baseHp = cls.maxHp,
@@ -1016,6 +1474,7 @@ data class ZombiePlayerProfile(
             gearArmorPct = vestArmorPct,
             skillArmorPct = skillArmorPct,
             totalArmorPct = totalArmorPct,
+            effectiveHp = effectiveHp,
             baseSpeed = cls.baseSpeed.roundToInt(),
             totalSpeed = totalSpeed,
             critBonusPct = critBonusPct
@@ -1023,6 +1482,18 @@ data class ZombiePlayerProfile(
     }
 
     fun xpNeededForNext(): Int = xpForNextLevel(level)
+
+    fun selectClass(cls: ZombieClass): ZombiePlayerProfile {
+        if (cls == selectedClass) return this
+        // Сохраняем все открытые стволы в инвентаре; активные слоты перестраиваем под новый класс
+        val normalized = normalizeEquippedSlots(
+            raw = equippedWeapons,
+            unlocked = unlockedWeapons,
+            cls = cls,
+            autoFillCompatible = true
+        )
+        return copy(selectedClass = cls, equippedWeapons = normalized)
+    }
 
     fun grantRewards(xpEarned: Int, creditsEarned: Int): Pair<ZombiePlayerProfile, Int> {
         var curXp = max(0, xp) + max(0, xpEarned)
@@ -1059,27 +1530,164 @@ data class ZombiePlayerProfile(
         return copy(skillPoints = skillPoints - 1, classSkillRanks = nextMap)
     }
 
-    fun unlockWeapon(weapon: ZombieWeaponDef): ZombiePlayerProfile? {
-        if (weapon in unlockedWeapons) return null
-        if (credits < weapon.unlockCost) return null
-        val nextUnlocked = unlockedWeapons + weapon
-        val nextLevels = weaponLevels + (weapon to 1)
-        val nextTiers = weaponTiers + (weapon to ZombieItemTier.STANDARD)
-        val nextEquipped = equippedWeapons.toMutableList()
-        if (nextEquipped.size < 3) {
-            while (nextEquipped.size < 3) nextEquipped.add(ZombieWeaponDef.HVM_001_PISTOL)
-        }
-        if (nextEquipped[1] == ZombieWeaponDef.HVM_001_PISTOL) {
-            nextEquipped[1] = weapon
-        } else if (nextEquipped[2] == ZombieWeaponDef.HVM_001_PISTOL) {
-            nextEquipped[2] = weapon
-        }
+    fun grantCase(lootCase: ZombieLootCase): ZombiePlayerProfile {
+        val cleanId = lootCase.id.trim()
+        if (cleanId.isEmpty()) return this
+        if (cleanId in claimedCaseGrantIds || cases.any { it.id == cleanId }) return this
+        val nextClaimed = (claimedCaseGrantIds + cleanId).takeLast(MAX_CLAIMED_CASE_GRANT_IDS)
         return copy(
-            credits = credits - weapon.unlockCost,
-            unlockedWeapons = nextUnlocked,
-            weaponLevels = nextLevels,
-            weaponTiers = nextTiers,
-            equippedWeapons = normalizeEquippedSlots(nextEquipped, nextUnlocked)
+            cases = cases + lootCase.copy(id = cleanId),
+            claimedCaseGrantIds = nextClaimed
+        )
+    }
+
+    fun grantCases(newCases: List<ZombieLootCase>): ZombiePlayerProfile {
+        var acc = this
+        for (c in newCases) {
+            acc = acc.grantCase(c)
+        }
+        return acc
+    }
+
+    /**
+     * Бесплатное открытие кейса из хранилища.
+     * Сразу удаляет кейс из списка (защита от двойного клика).
+     * Первый кейс для класса без совместимого оружия гарантирует подходящий ствол (1 раз на класс).
+     */
+    fun openCase(
+        caseId: String,
+        rng: kotlin.random.Random = kotlin.random.Random.Default
+    ): Pair<ZombiePlayerProfile, ZombieCaseOpenResult>? {
+        val idx = cases.indexOfFirst { it.id == caseId }
+        if (idx < 0) return null
+        val target = cases[idx]
+        val remainingCases = cases.toMutableList().apply { removeAt(idx) }
+
+        val needsStarterWeapon = !hasCompatibleWeapon(selectedClass) && selectedClass !in starterGuaranteeClasses
+        if (needsStarterWeapon) {
+            val pool = ZombieWeaponDef.starterPoolFor(selectedClass)
+            val weapon = pool[rng.nextInt(pool.size)]
+            val rolledTier = target.tier.rollItemTier(rng)
+            val nextUnlocked = unlockedWeapons + weapon
+            val nextTiers = weaponTiers + (weapon to rolledTier)
+            val nextLevels = weaponLevels + (weapon to 1)
+            val nextGuarantees = starterGuaranteeClasses + selectedClass
+            val result = ZombieCaseOpenResult(
+                caseId = target.id,
+                caseTier = target.tier,
+                item = ZombieCaseDropItem.Weapon(weapon, rolledTier),
+                isNewUnlock = true,
+                isTierUpgrade = false,
+                previousTier = null,
+                isDuplicate = false,
+                isCompatibleWithSelectedClass = true,
+                starterGuaranteed = true,
+                dismantleMaterials = 0
+            )
+            val updated = copy(
+                unlockedWeapons = nextUnlocked,
+                weaponTiers = nextTiers,
+                weaponLevels = nextLevels,
+                cases = remainingCases,
+                starterGuaranteeClasses = nextGuarantees
+            )
+            return updated to result
+        }
+
+        val rollArmor = rng.nextFloat() < 0.32f
+        val rolledTier = target.tier.rollItemTier(rng)
+        if (rollArmor) {
+            val pool = ZombieArmorDef.forTier(rolledTier)
+            val armor = pool[rng.nextInt(pool.size)]
+            val isNew = armor !in unlockedArmors
+            val nextUnlocked = unlockedArmors + armor
+            val nextLevels = if (isNew) armorLevels + (armor to 1) else armorLevels
+            val result = ZombieCaseOpenResult(
+                caseId = target.id,
+                caseTier = target.tier,
+                item = ZombieCaseDropItem.Armor(armor),
+                isNewUnlock = isNew,
+                isTierUpgrade = false,
+                previousTier = null,
+                isDuplicate = !isNew,
+                isCompatibleWithSelectedClass = true,
+                starterGuaranteed = false,
+                dismantleMaterials = if (isNew) 0 else armor.dismantleMaterials
+            )
+            return copy(
+                unlockedArmors = nextUnlocked,
+                armorLevels = nextLevels,
+                cases = remainingCases
+            ) to result
+        } else {
+            // 75% шанс оружия под текущий класс, 25% — любой класс (для развития других специализаций)
+            val classPool = ZombieWeaponDef.forClass(selectedClass)
+            val pool = if (rng.nextFloat() < 0.75f && classPool.isNotEmpty()) classPool else ZombieWeaponDef.entries
+            val weapon = pool[rng.nextInt(pool.size)]
+            val alreadyOwned = weapon in unlockedWeapons
+            val existingTier = if (alreadyOwned) weaponTier(weapon) else null
+            val isUpgrade = alreadyOwned && existingTier != null && rolledTier.ordinal > existingTier.ordinal
+            val isDuplicate = alreadyOwned && !isUpgrade
+
+            val nextUnlocked = unlockedWeapons + weapon
+            val nextTiers = when {
+                !alreadyOwned -> weaponTiers + (weapon to rolledTier)
+                isUpgrade -> weaponTiers + (weapon to rolledTier)
+                else -> weaponTiers
+            }
+            val nextLevels = if (!alreadyOwned) weaponLevels + (weapon to 1) else weaponLevels
+            val nextGuarantees = if (weapon.isCompatibleWith(selectedClass)) starterGuaranteeClasses + selectedClass else starterGuaranteeClasses
+            val dismantleMat = when {
+                isDuplicate -> rolledTier.dismantleMaterials
+                isUpgrade -> (existingTier?.dismantleMaterials ?: 10) / 2
+                else -> 0
+            }
+            val result = ZombieCaseOpenResult(
+                caseId = target.id,
+                caseTier = target.tier,
+                item = ZombieCaseDropItem.Weapon(weapon, rolledTier),
+                isNewUnlock = !alreadyOwned,
+                isTierUpgrade = isUpgrade,
+                previousTier = existingTier,
+                isDuplicate = isDuplicate,
+                isCompatibleWithSelectedClass = weapon.isCompatibleWith(selectedClass),
+                starterGuaranteed = false,
+                dismantleMaterials = dismantleMat
+            )
+            return copy(
+                unlockedWeapons = nextUnlocked,
+                weaponTiers = nextTiers,
+                weaponLevels = nextLevels,
+                cases = remainingCases,
+                starterGuaranteeClasses = nextGuarantees
+            ) to result
+        }
+    }
+
+    /**
+     * Однократный разбор дубликата из открытого кейса на материалы (защищено от двойного клика по grantId).
+     */
+    fun dismantleCaseDuplicate(result: ZombieCaseOpenResult): ZombiePlayerProfile? {
+        if (result.dismantleMaterials <= 0) return null
+        val dismantleKey = "dism:${result.caseId}"
+        if (dismantleKey in claimedCaseGrantIds) return null
+        val nextClaimed = (claimedCaseGrantIds + dismantleKey).takeLast(MAX_CLAIMED_CASE_GRANT_IDS)
+        return copy(
+            materials = (materials + result.dismantleMaterials).coerceAtMost(999_999),
+            claimedCaseGrantIds = nextClaimed
+        )
+    }
+
+    fun dismantleWeapon(weapon: ZombieWeaponDef): ZombiePlayerProfile? {
+        if (weapon !in unlockedWeapons) return null
+        return copy(
+            materials = (materials + weaponTier(weapon).dismantleMaterials).coerceAtMost(999_999),
+            unlockedWeapons = unlockedWeapons - weapon,
+            equippedWeapons = equippedWeapons.map { if (it == weapon) null else it },
+            weaponLevels = weaponLevels - weapon,
+            weaponTiers = weaponTiers - weapon,
+            // Removing the last gun must not reset the once-per-class field crate.
+            starterGuaranteeClasses = starterGuaranteeClasses + weapon.category.allowedClasses
         )
     }
 
@@ -1098,35 +1706,36 @@ data class ZombiePlayerProfile(
     fun upgradeWeaponTier(weapon: ZombieWeaponDef): ZombiePlayerProfile? {
         if (weapon !in unlockedWeapons) return null
         val nextTier = weaponTier(weapon).nextTier() ?: return null
-        if (credits < nextTier.upgradeCostCredits) return null
+        if (credits < nextTier.upgradeCostCredits || materials < nextTier.upgradeCostMaterials) return null
         return copy(
             credits = credits - nextTier.upgradeCostCredits,
+            materials = materials - nextTier.upgradeCostMaterials,
             weaponTiers = weaponTiers + (weapon to nextTier)
         )
     }
 
-    fun equipWeaponSlot(slot: Int, weapon: ZombieWeaponDef): ZombiePlayerProfile {
-        if (weapon !in unlockedWeapons) return this
-        if (slot !in 1..2) return this // Слот 0 всегда пистолет
-        val next = normalizeEquippedSlots(equippedWeapons, unlockedWeapons).toMutableList()
-        val otherSlot = if (slot == 1) 2 else 1
-        if (weapon != ZombieWeaponDef.HVM_001_PISTOL && next[otherSlot] == weapon) {
-            // Перестановка слотов вместо дублирования одного ствола (и двойного боезапаса)
-            next[otherSlot] = next[slot]
+    fun equipWeaponSlot(slot: Int, weapon: ZombieWeaponDef?): ZombiePlayerProfile {
+        if (slot !in 0..2) return this
+        if (weapon != null && (weapon !in unlockedWeapons || !weapon.isCompatibleWith(selectedClass))) return this
+        val next = normalizeEquippedSlots(equippedWeapons, unlockedWeapons, selectedClass, autoFillCompatible = false).toMutableList()
+        if (weapon != null) {
+            val existingIdx = next.indexOf(weapon)
+            if (existingIdx >= 0 && existingIdx != slot) {
+                // Перестановка слотов вместо дублирования одного ствола (и двойного боезапаса)
+                next[existingIdx] = next[slot]
+            }
         }
         next[slot] = weapon
-        return copy(equippedWeapons = normalizeEquippedSlots(next, unlockedWeapons))
+        return copy(equippedWeapons = normalizeEquippedSlots(next, unlockedWeapons, selectedClass, autoFillCompatible = false))
     }
 
-    fun unlockArmor(armor: ZombieArmorDef): ZombiePlayerProfile? {
-        if (armor in unlockedArmors) return null
-        if (credits < armor.unlockCost) return null
-        return copy(
-            credits = credits - armor.unlockCost,
-            unlockedArmors = unlockedArmors + armor,
-            armorLevels = armorLevels + (armor to 1),
-            equippedArmor = equippedArmor + (armor.slot to armor)
-        )
+    fun equipWeaponFirstAvailable(weapon: ZombieWeaponDef): ZombiePlayerProfile {
+        if (weapon !in unlockedWeapons || !weapon.isCompatibleWith(selectedClass)) return this
+        val cur = normalizeEquippedSlots(equippedWeapons, unlockedWeapons, selectedClass, autoFillCompatible = false)
+        if (weapon in cur) return this
+        val emptyIdx = cur.indexOfFirst { it == null }
+        val targetSlot = if (emptyIdx >= 0) emptyIdx else 0
+        return equipWeaponSlot(targetSlot, weapon)
     }
 
     fun upgradeArmor(armor: ZombieArmorDef): ZombiePlayerProfile? {
@@ -1146,6 +1755,11 @@ data class ZombiePlayerProfile(
         return copy(equippedArmor = equippedArmor + (armor.slot to armor))
     }
 
+    fun unequipArmor(slot: ZombieArmorSlot): ZombiePlayerProfile {
+        if (slot !in equippedArmor) return this
+        return copy(equippedArmor = equippedArmor - slot)
+    }
+
     companion object {
         fun xpForNextLevel(level: Int): Int {
             val l = level.coerceIn(1, ZOMBIE_MAX_PLAYER_LEVEL)
@@ -1153,18 +1767,27 @@ data class ZombiePlayerProfile(
         }
 
         fun normalizeEquippedSlots(
-            raw: List<ZombieWeaponDef>,
-            unlocked: Set<ZombieWeaponDef>
-        ): List<ZombieWeaponDef> {
-            val slot0 = ZombieWeaponDef.HVM_001_PISTOL
-            val slot1 = raw.getOrNull(1)?.takeIf { it in unlocked } ?: ZombieWeaponDef.HVM_001_PISTOL
-            val rawSlot2 = raw.getOrNull(2)?.takeIf { it in unlocked } ?: ZombieWeaponDef.HVM_001_PISTOL
-            val slot2 = if (rawSlot2 != ZombieWeaponDef.HVM_001_PISTOL && rawSlot2 == slot1) {
-                ZombieWeaponDef.HVM_001_PISTOL
-            } else {
-                rawSlot2
+            raw: List<ZombieWeaponDef?>,
+            unlocked: Set<ZombieWeaponDef>,
+            cls: ZombieClass? = null,
+            autoFillCompatible: Boolean = false
+        ): List<ZombieWeaponDef?> {
+            val seen = HashSet<ZombieWeaponDef>(3)
+            val result = MutableList<ZombieWeaponDef?>(3) { idx ->
+                val candidate = raw.getOrNull(idx)
+                val valid = candidate != null &&
+                    candidate in unlocked &&
+                    (cls == null || candidate.isCompatibleWith(cls)) &&
+                    seen.add(candidate)
+                if (valid) candidate else null
             }
-            return listOf(slot0, slot1, slot2)
+            if (autoFillCompatible && result.all { it == null }) {
+                val compat = unlocked.filter { cls == null || it.isCompatibleWith(cls) }
+                for (i in 0 until min(3, compat.size)) {
+                    result[i] = compat[i]
+                }
+            }
+            return result
         }
     }
 }
@@ -1191,9 +1814,13 @@ object ZombieProfileStore {
 
         return runCatching {
             val root = JSONObject(rawJson)
+            val schemaVersion = root.optInt("profileVersion", 2)
+            val isLegacyV2 = schemaVersion < ZOMBIE_PROFILE_SCHEMA_VERSION
+
             val level = root.optInt("level", 1).coerceIn(1, ZOMBIE_MAX_PLAYER_LEVEL)
             val xp = root.optInt("xp", 0).coerceIn(0, ZombiePlayerProfile.xpForNextLevel(level) * 2)
-            val credits = root.optInt("credits", 350).coerceIn(0, 99_999_999)
+            val credits = root.optInt("credits", if (isLegacyV2) 350 else 0).coerceIn(0, 99_999_999)
+            val materials = root.optInt("materials", 0).coerceIn(0, 999_999)
             val skillPoints = root.optInt("skillPoints", 1).coerceIn(0, ZOMBIE_MAX_PLAYER_LEVEL * 4)
             val selectedClass = ZombieClass.fromName(root.optString("selectedClass", "ASSAULT"))
             val selectedLocation = ZombieLocation.fromName(root.optString("selectedLocation", "OUTPOST_7"))
@@ -1210,12 +1837,14 @@ object ZombieProfileStore {
             }
 
             val unlockedWeapons = LinkedHashSet<ZombieWeaponDef>().apply {
-                add(ZombieWeaponDef.HVM_001_PISTOL)
                 val arr = root.optJSONArray("unlockedWeapons")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        ZombieWeaponDef.entries.firstOrNull { it.name == arr.optString(i) }?.let(::add)
+                        ZombieWeaponDef.fromNameOrNull(arr.optString(i))?.let(::add)
                     }
+                } else if (isLegacyV2) {
+                    // Сохраняем стартовый пистолет только при миграции старых профилей v2
+                    add(ZombieWeaponDef.HVM_001_PISTOL)
                 }
             }
 
@@ -1231,17 +1860,22 @@ object ZombieProfileStore {
                 weaponLevels[w] = (wLvlObj?.optInt(w.name, 1) ?: 1).coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)
             }
 
-            val equippedRaw = ArrayList<ZombieWeaponDef>(3)
+            val equippedRaw = ArrayList<ZombieWeaponDef?>(3)
             val eqArr = root.optJSONArray("equippedWeapons")
             if (eqArr != null) {
                 for (i in 0 until eqArr.length()) {
-                    equippedRaw.add(ZombieWeaponDef.fromName(eqArr.optString(i)))
+                    val rawName = if (eqArr.isNull(i)) null else eqArr.optString(i, "")
+                    equippedRaw.add(ZombieWeaponDef.fromNameOrNull(rawName))
                 }
             }
-            val equippedWeapons = ZombiePlayerProfile.normalizeEquippedSlots(equippedRaw, unlockedWeapons)
+            val equippedWeapons = ZombiePlayerProfile.normalizeEquippedSlots(
+                raw = equippedRaw,
+                unlocked = unlockedWeapons,
+                cls = selectedClass,
+                autoFillCompatible = isLegacyV2
+            )
 
             val unlockedArmors = LinkedHashSet<ZombieArmorDef>().apply {
-                ZombieArmorSlot.entries.forEach { add(ZombieArmorDef.starterFor(it)) }
                 val arr = root.optJSONArray("unlockedArmors")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
@@ -1260,10 +1894,49 @@ object ZombieProfileStore {
             val eqArmorObj = root.optJSONObject("equippedArmor")
             for (slot in ZombieArmorSlot.entries) {
                 val parsed = ZombieArmorDef.fromName(eqArmorObj?.optString(slot.name))
-                equippedArmor[slot] = if (parsed != null && parsed.slot == slot && parsed in unlockedArmors) {
-                    parsed
-                } else {
-                    ZombieArmorDef.starterFor(slot)
+                if (parsed != null && parsed.slot == slot && parsed in unlockedArmors) {
+                    equippedArmor[slot] = parsed
+                }
+            }
+
+            val cases = ArrayList<ZombieLootCase>()
+            val casesArr = root.optJSONArray("cases")
+            if (casesArr != null) {
+                for (i in 0 until casesArr.length()) {
+                    val obj = casesArr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    cases.add(
+                        ZombieLootCase(
+                            id = id,
+                            tier = ZombieCaseTier.fromName(obj.optString("tier")),
+                            sourceBoss = ZombieBossType.fromNameOrNull(obj.optString("sourceBoss")),
+                            wave = obj.optInt("wave", 1).coerceAtLeast(1),
+                            earnedAtMs = obj.optLong("earnedAtMs", 0L)
+                        )
+                    )
+                }
+            }
+
+            val claimedIds = ArrayList<String>()
+            val claimedArr = root.optJSONArray("claimedCaseGrantIds")
+            if (claimedArr != null) {
+                for (i in 0 until claimedArr.length()) {
+                    val id = claimedArr.optString(i, "").trim()
+                    if (id.isNotEmpty()) claimedIds.add(id)
+                }
+            }
+
+            val starterClasses = LinkedHashSet<ZombieClass>()
+            val starterArr = root.optJSONArray("starterGuaranteeClasses")
+            if (starterArr != null) {
+                for (i in 0 until starterArr.length()) {
+                    ZombieClass.entries.firstOrNull { it.name.equals(starterArr.optString(i), ignoreCase = true) }?.let(starterClasses::add)
+                }
+            } else if (isLegacyV2) {
+                // В мигрированных профилях классы с уже имеющимся совместимым оружием не получают повторную стартовую гарантию
+                for (cls in ZombieClass.entries) {
+                    if (unlockedWeapons.any { it.isCompatibleWith(cls) }) starterClasses.add(cls)
                 }
             }
 
@@ -1274,6 +1947,7 @@ object ZombieProfileStore {
             ZombiePlayerProfile(
                 playerName = root.optString("playerName", "").take(20),
                 credits = credits,
+                materials = materials,
                 xp = xp,
                 level = level,
                 skillPoints = skillPoints,
@@ -1288,12 +1962,20 @@ object ZombieProfileStore {
                 unlockedArmors = unlockedArmors,
                 armorLevels = armorLevels,
                 equippedArmor = equippedArmor,
+                cases = cases,
+                claimedCaseGrantIds = claimedIds.takeLast(MAX_CLAIMED_CASE_GRANT_IDS),
+                starterGuaranteeClasses = starterClasses,
                 bestScore = max(legacyBestScore, jsonBestScore).coerceIn(0, ZOMBIE_MAX_LEADERBOARD_SCORE),
                 bestWave = max(legacyBestWave, jsonBestWave).coerceAtLeast(1),
                 totalKills = max(legacyTotalKills, jsonTotalKills).coerceAtLeast(0),
                 audioEnabled = root.optBoolean("audioEnabled", true),
                 autoAimEnabled = root.optBoolean("autoAimEnabled", true),
-                deathAnimationEnabled = root.optBoolean("deathAnimationEnabled", true)
+                deathAnimationEnabled = root.optBoolean("deathAnimationEnabled", true),
+                cameraZoom = root.optDouble("cameraZoom", ZOMBIE_CAMERA_ZOOM_DEFAULT.toDouble())
+                    .toFloat()
+                    .takeIf { it.isFinite() }
+                    ?.coerceIn(ZOMBIE_CAMERA_ZOOM_MIN, ZOMBIE_CAMERA_ZOOM_MAX)
+                    ?: ZOMBIE_CAMERA_ZOOM_DEFAULT
             )
         }.getOrElse {
             ZombiePlayerProfile(
@@ -1312,8 +1994,10 @@ object ZombieProfileStore {
         val clampedKills = profile.totalKills.coerceAtLeast(0)
 
         val root = JSONObject().apply {
+            put("profileVersion", ZOMBIE_PROFILE_SCHEMA_VERSION)
             put("playerName", profile.playerName.take(20))
             put("credits", profile.credits.coerceAtLeast(0))
+            put("materials", profile.materials.coerceAtLeast(0))
             put("xp", profile.xp.coerceAtLeast(0))
             put("level", profile.level.coerceIn(1, ZOMBIE_MAX_PLAYER_LEVEL))
             put("skillPoints", profile.skillPoints.coerceAtLeast(0))
@@ -1329,29 +2013,52 @@ object ZombieProfileStore {
                 }
             })
             put("unlockedWeapons", JSONArray().apply {
-                (profile.unlockedWeapons + ZombieWeaponDef.HVM_001_PISTOL).forEach { put(it.name) }
+                profile.unlockedWeapons.forEach { put(it.name) }
             })
             put("weaponTiers", JSONObject().apply {
-                profile.weaponTiers.forEach { (k, v) -> put(k.name, v.name) }
+                profile.weaponTiers.forEach { (k, v) -> if (k in profile.unlockedWeapons) put(k.name, v.name) }
             })
             put("weaponLevels", JSONObject().apply {
-                profile.weaponLevels.forEach { (k, v) -> put(k.name, v.coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)) }
+                profile.weaponLevels.forEach { (k, v) -> if (k in profile.unlockedWeapons) put(k.name, v.coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)) }
             })
             put("equippedWeapons", JSONArray().apply {
-                ZombiePlayerProfile.normalizeEquippedSlots(profile.equippedWeapons, profile.unlockedWeapons)
-                    .forEach { put(it.name) }
+                ZombiePlayerProfile.normalizeEquippedSlots(
+                    profile.equippedWeapons,
+                    profile.unlockedWeapons,
+                    profile.selectedClass,
+                    autoFillCompatible = false
+                ).forEach { put(it?.name ?: "") }
             })
             put("unlockedArmors", JSONArray().apply {
                 profile.unlockedArmors.forEach { put(it.name) }
             })
             put("armorLevels", JSONObject().apply {
-                profile.armorLevels.forEach { (k, v) -> put(k.name, v.coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)) }
+                profile.armorLevels.forEach { (k, v) -> if (k in profile.unlockedArmors) put(k.name, v.coerceIn(1, ZOMBIE_MAX_ITEM_LEVEL)) }
             })
             put("equippedArmor", JSONObject().apply {
                 ZombieArmorSlot.entries.forEach { slot ->
-                    val piece = profile.equippedArmor[slot] ?: ZombieArmorDef.starterFor(slot)
-                    put(slot.name, piece.name)
+                    val piece = profile.equippedArmor[slot]
+                    if (piece != null && piece.slot == slot && piece in profile.unlockedArmors) {
+                        put(slot.name, piece.name)
+                    }
                 }
+            })
+            put("cases", JSONArray().apply {
+                profile.cases.forEach { c ->
+                    put(JSONObject().apply {
+                        put("id", c.id)
+                        put("tier", c.tier.name)
+                        put("sourceBoss", c.sourceBoss?.name.orEmpty())
+                        put("wave", c.wave)
+                        put("earnedAtMs", c.earnedAtMs)
+                    })
+                }
+            })
+            put("claimedCaseGrantIds", JSONArray().apply {
+                profile.claimedCaseGrantIds.takeLast(MAX_CLAIMED_CASE_GRANT_IDS).forEach { put(it) }
+            })
+            put("starterGuaranteeClasses", JSONArray().apply {
+                profile.starterGuaranteeClasses.forEach { put(it.name) }
             })
             put("bestScore", clampedBestScore)
             put("bestWave", clampedBestWave)
@@ -1359,6 +2066,7 @@ object ZombieProfileStore {
             put("audioEnabled", profile.audioEnabled)
             put("autoAimEnabled", profile.autoAimEnabled)
             put("deathAnimationEnabled", profile.deathAnimationEnabled)
+            put("cameraZoom", profile.cameraZoom.coerceIn(ZOMBIE_CAMERA_ZOOM_MIN, ZOMBIE_CAMERA_ZOOM_MAX).toDouble())
         }
 
         prefs.edit()

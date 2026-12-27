@@ -125,10 +125,11 @@ class ZombieDeathFinaleTest {
         assertEquals(killer.id, player.primaryA?.snap?.id, "Last melee attacker must be first grabber")
         assertEquals(rival.id, player.primaryB?.snap?.id, "Flank rival must be second contestant")
         assertTrue(player.winnerIndex in 0..1)
-        assertTrue(player.durationSec in 4.0f..4.5f)
+        val extra = player.firstTear - ZombieDeathFinalePlayer.DUAL_TEAR_TIME_SEC
+        assertEquals(ZombieDeathFinalePlayer.DUAL_DURATION_SEC + extra, player.durationSec, 0.01f)
 
         // 1. До отрыва: рука часть тела героя, отдельного объекта нет (без дубля!)
-        player.seekTo(ZombieDeathFinalePlayer.DUAL_TEAR_TIME_SEC - 0.002f)
+        player.seekTo(player.firstTear - 0.002f)
         assertFalse(player.heroPose.armDetached)
         assertFalse(player.severedArm.active)
         val preTearX = player.heroPose.intactArmMidX
@@ -136,7 +137,7 @@ class ZombieDeathFinaleTest {
         val preTearAngle = player.heroPose.intactArmAngle
 
         // 2. В момент отрыва: единый объект появляется ТОЧНО в прежнем положении без скачка!
-        player.seekTo(ZombieDeathFinalePlayer.DUAL_TEAR_TIME_SEC)
+        player.seekTo(player.firstTear)
         assertTrue(player.heroPose.armDetached)
         assertTrue(player.severedArm.active)
         assertTrue(hypot(player.severedArm.x - preTearX, player.severedArm.y - preTearY) < 0.5f, "Zero jump on arm tear")
@@ -146,7 +147,7 @@ class ZombieDeathFinaleTest {
         val a = checkNotNull(player.primaryA)
         val b = checkNotNull(player.primaryB)
 
-        player.seekTo(1.78f) // A ведёт первый рывок
+        player.seekTo(extra + 1.78f) // A ведёт первый рывок
         assertTrue(a.holdingArm && b.holdingArm, "Both zombies must grip the arm during tug-of-war")
         val armXAtTug1 = player.severedArm.x
         val armYAtTug1 = player.severedArm.y
@@ -160,17 +161,27 @@ class ZombieDeathFinaleTest {
         assertTrue(abs(segA1 - a.snap.radius * 1.00f) < 0.8f, "Upper arm length preserved")
         assertTrue(abs(segA2 - a.snap.radius * 1.02f) < 0.8f, "Forearm length preserved")
 
-        player.seekTo(2.55f) // B совершает встречный рывок — смена преимущества!
+        player.seekTo(extra + 2.55f) // B совершает встречный рывок — смена преимущества!
         val armShiftBetweenTugs = hypot(player.severedArm.x - armXAtTug1, player.severedArm.y - armYAtTug1)
         assertTrue(armShiftBetweenTugs > 22f, "Counter-yank must visibly pull arm across center: shift=$armShiftBetweenTugs")
 
         // 4. Срыв хвата (2.92с) -> ровно один победитель с рукой, проигравший отпустил хват
-        player.seekTo(3.55f)
+        player.seekTo(extra + 3.55f)
         val winner = if (player.winnerIndex == 0) a else b
         val loser = if (player.winnerIndex == 0) b else a
         assertTrue(winner.holdingArm, "Winner must hold the severed arm after snap")
         assertFalse(loser.holdingArm, "Loser must release grip after snap")
         assertTrue(winner.leftArmIk.active && winner.rightArmIk.active, "Winner holds arm with both hands while biting")
+
+        // 4б. К концу сцены (4.05с) проигравший переключается с отшагивания на поедание основной тушки!
+        player.seekTo(extra + 4.05f)
+        assertTrue(winner.holdingArm, "Winner keeps cradling the severed arm")
+        assertFalse(loser.holdingArm, "Loser is gnawing the main torso, not holding the arm")
+        assertTrue(
+            hypot(loser.x - player.heroPose.x, loser.y - player.heroPose.y) < 62f,
+            "Loser should move onto the main torso to feast when few zombies are nearby"
+        )
+        assertTrue(loser.leftArmIk.active && loser.rightArmIk.active, "Loser hands must grip the main torso")
 
         // 5. Полное проигрывание без повтора звуков и без побочных эффектов для инвентаря
         val freshPlayer = ZombieDeathFinalePlayer(snap, engine.mapLayout.obstacles)
@@ -191,7 +202,15 @@ class ZombieDeathFinaleTest {
     fun finaleHandlesZeroOneCrowdBossWallAndCornerWithoutClipping() {
         // 1. 0 врагов (смерть от кислоты вдали) -> короткое падение COLLAPSE_ONLY
         val acidEngine = ZombieShooterEngine(Random(11))
-        acidEngine.startNewRun(ZombieLocation.MELTDOWN_LAB, ZombieDifficulty.NORMAL, seed = 11L)
+        acidEngine.startNewRun(
+            location = ZombieLocation.MELTDOWN_LAB,
+            difficulty = ZombieDifficulty.NORMAL,
+            loadout = ZombieLoadout(
+                selectedClass = ZombieClass.ASSAULT,
+                equippedWeapons = listOf(ZombieWeaponDef.HVM_001_PISTOL, null, null)
+            ),
+            seed = 11L
+        )
         acidEngine.autoAimEnabled = false
         acidEngine.zombies.clear()
         acidEngine.localPlayer.emergencyReviveAvailable = false
@@ -222,11 +241,11 @@ class ZombieDeathFinaleTest {
         assertEquals(ZombieDeathFinaleMode.SOLO_FEAST, soloPlayer.mode)
         assertNotNull(soloPlayer.primaryA)
         assertNull(soloPlayer.primaryB)
-        soloPlayer.seekTo(1.5f)
+        soloPlayer.seekTo(soloPlayer.firstTear + .6f)
         assertTrue(soloPlayer.severedArm.active)
         assertTrue(soloPlayer.primaryA!!.holdingArm)
 
-        // 3. Толпа из 12 врагов + Босс Разрушитель -> не более 2 основных + 3 фоновых, центр схватки свободен
+        // 3. Толпа из 12 врагов + Босс Разрушитель -> до 2 основных + 3 утаскивателя конечностей + до 3 поедателей тушки (до 8 всего)
         val crowdEngine = ZombieShooterEngine(Random(13))
         crowdEngine.startNewRun(ZombieLocation.ONSLAUGHT_HELIPAD, ZombieDifficulty.NORMAL, seed = 13L)
         crowdEngine.autoAimEnabled = false
@@ -248,10 +267,53 @@ class ZombieDeathFinaleTest {
         val crowdSnap = assertNotNull(crowdEngine.lastDeathFinaleSnapshot)
         val crowdPlayer = ZombieDeathFinalePlayer(crowdSnap, crowdEngine.mapLayout.obstacles)
         assertEquals(ZombieDeathFinaleMode.DUAL_TUG_OF_WAR, crowdPlayer.mode)
-        assertTrue(crowdPlayer.feeders.size in 1..3, "Feeders capped at 3: ${crowdPlayer.feeders.size}")
-        assertTrue(crowdPlayer.participatingZombieIds.size <= 5)
-        crowdPlayer.seekTo(2.1f)
-        // Ни один фоновый поедатель не перекрывает оторванную руку
+        val activeLimbTakers = crowdPlayer.limbTakers.filterNotNull()
+        assertEquals(3, activeLimbTakers.size, "All 3 extra limbs should have dedicated takers in a crowd")
+        assertTrue(crowdPlayer.torsoFeeders.size in 1..3, "Main torso must also be eaten simultaneously: ${crowdPlayer.torsoFeeders.size}")
+        assertTrue(crowdPlayer.participatingZombieIds.size in 6..8, "Crowd finale should engage 6..8 zombies: ${crowdPlayer.participatingZombieIds.size}")
+
+        // Почти одновременный каскадный отрыв всех 4 конечностей + сочные брызги крови!
+        var maxBloodDroplets = 0
+        val crowdCues = ArrayList<ZombieFinaleSoundCue>()
+        val freshCrowd = ZombieDeathFinalePlayer(crowdSnap, crowdEngine.mapLayout.obstacles)
+        while (!freshCrowd.isFinished) {
+            crowdCues.addAll(freshCrowd.advance(1f / 60f))
+            val liveDrops = freshCrowd.droplets.count { it.active && it.life > 0f }
+            if (liveDrops > maxBloodDroplets) maxBloodDroplets = liveDrops
+        }
+        assertEquals(4, crowdCues.count { it == ZombieFinaleSoundCue.ARM_TEAR }, "All 4 limb tears must fire ARM_TEAR once each")
+        assertTrue(maxBloodDroplets >= 32, "Simultaneous 4-limb blood bursts must stay alive without overwriting: peak=$maxBloodDroplets")
+
+        // Проверяем: к t=1.55с все 4 конечности оторваны с микро-разбросом, а к t=2.60с каждая утащена в сторону и грызётся в IK-лапах!
+        crowdPlayer.seekTo(1.55f)
+        assertTrue(crowdPlayer.severedArm.active)
+        assertTrue(crowdPlayer.fragments.all { it.active && it.age > 0f }, "All 3 remaining limbs must detach near-simultaneously")
+        assertTrue(
+            abs(crowdPlayer.fragments[0].age - crowdPlayer.fragments[1].age) > 0.04f,
+            "Limb tears should have organic micro-stagger rather than robotic identical timing"
+        )
+
+        crowdPlayer.seekTo(2.60f)
+        for (i in crowdPlayer.fragments.indices) {
+            val frag = crowdPlayer.fragments[i]
+            val taker = checkNotNull(crowdPlayer.limbTakers[i])
+            assertTrue(frag.active && taker.holdingArm, "Limb taker $i must keep holding limb (not drop it)")
+            assertTrue(hypot(frag.dx, frag.dy) > 22f, "Limb $i must be dragged aside from body: d=${hypot(frag.dx, frag.dy)}")
+            val handDist = hypot(taker.rightArmIk.haX - frag.x, taker.rightArmIk.haY - frag.y)
+            assertTrue(handDist < frag.halfLen + 8f, "Limb taker $i hand must stay attached to dragged limb: dist=$handDist")
+        }
+        for (tf in crowdPlayer.torsoFeeders) {
+            assertTrue(
+                hypot(tf.x - crowdPlayer.heroPose.x, tf.y - crowdPlayer.heroPose.y) < 62f,
+                "Torso feeder must stay crouched over the main torso"
+            )
+            if (tf.snap.kind == ZombieKind.RIOT_SHIELD) {
+                assertTrue(tf.rightArmIk.active, "Riot shield torso feeder must grip torso with free hand")
+            } else {
+                assertTrue(tf.leftArmIk.active && tf.rightArmIk.active, "Torso feeder must grip the main torso with IK hands")
+            }
+        }
+        // Ни один поедатель не перекрывает центр схватки за первую руку
         for (feeder in crowdPlayer.feeders) {
             val d = hypot(feeder.x - crowdPlayer.severedArm.x, feeder.y - crowdPlayer.severedArm.y)
             assertTrue(d >= feeder.snap.radius * 0.7f, "Feeder overlaps severed arm center: d=$d")
@@ -299,6 +361,10 @@ class ZombieDeathFinaleTest {
         engine.localPlayer.x = 640f; engine.localPlayer.y = 430f
         val k1 = engine.spawnDebugZombie(ZombieKind.SHAMBLER, 678f, 430f, hpOverride = 400f)
         engine.spawnDebugZombie(ZombieKind.RUNNER, 600f, 365f, hpOverride = 400f)
+        engine.spawnDebugZombie(ZombieKind.BLOATER, 575f, 470f, hpOverride = 400f)
+        engine.spawnDebugZombie(ZombieKind.SPITTER, 695f, 488f, hpOverride = 400f)
+        engine.spawnDebugZombie(ZombieKind.STALKER, 585f, 425f, hpOverride = 400f)
+        engine.spawnDebugZombie(ZombieKind.SHAMBLER, 645f, 500f, hpOverride = 400f)
         killSoloPlayerByMelee(engine, k1)
         val snap = assertNotNull(engine.lastDeathFinaleSnapshot)
 
@@ -311,7 +377,7 @@ class ZombieDeathFinaleTest {
             val cues = ArrayList<ZombieFinaleSoundCue>()
             val dt = 1f / fps
             var guard = 0
-            while (!p.isFinished && guard++ < fps * 10) {
+            while (!p.isFinished && guard++ < fps * 15) {
                 cues.addAll(p.advance(dt))
             }
             assertTrue(p.isFinished, "Must finish at $fps FPS")
@@ -327,11 +393,12 @@ class ZombieDeathFinaleTest {
         val laggyCues = ArrayList<ZombieFinaleSoundCue>()
         val unevenDts = floatArrayOf(0.016f, 0.18f, 0.22f, 0.05f, 0.24f, 0.19f, 0.24f)
         var idx = 0
-        while (!laggy.isFinished && idx < 40) {
+        while (!laggy.isFinished && idx < 110) {
             laggyCues.addAll(laggy.advance(unevenDts[idx % unevenDts.size]))
             idx++
         }
         assertTrue(laggy.isFinished)
+        assertTrue(laggy.fragments.all { it.active && it.age >= 0f && hypot(it.dx, it.dy) > 20f })
         assertEquals(refCues, laggyCues, "Dropped frames must emit identical one-shot cues")
     }
 

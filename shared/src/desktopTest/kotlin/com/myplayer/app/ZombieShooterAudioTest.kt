@@ -33,9 +33,9 @@ class ZombieShooterAudioTest {
         u16le(bytes, offset) or (u16le(bytes, offset + 2) shl 16)
 
     @Test
-    fun allSeventeenZombieSfxResourcesOpenFromDesktopResourcesAndDecodeAs16BitPcmWav() {
-        assertEquals(17, ZombieSoundEvent.entries.size)
-        assertEquals(17, PlatformZombieSoundEngine.SFX_RESOURCE_MAP.size)
+    fun allTwentyZombieSfxResourcesOpenFromDesktopResourcesAndDecodeAs16BitPcmWav() {
+        assertEquals(20, ZombieSoundEvent.entries.size)
+        assertEquals(20, PlatformZombieSoundEngine.SFX_RESOURCE_MAP.size)
 
         val resources = Resources.instance
         val backend = JavaSoundAudioBackend()
@@ -98,8 +98,8 @@ class ZombieShooterAudioTest {
     fun platformZombieSoundEngineLoadsAllSamplesAndPlaysWithoutThrowingUnderSkipNativeAudio() {
         val engine = PlatformZombieSoundEngine(Context(), initialEnabled = true)
         try {
-            assertTrue(engine.awaitReady(5000L), "SoundPool must finish loading all 17 SFX within 5s")
-            assertEquals(17, engine.loadedSampleCount)
+            assertTrue(engine.awaitReady(5000L), "SoundPool must finish loading all 20 SFX within 5s")
+            assertEquals(20, engine.loadedSampleCount)
             for (event in ZombieSoundEvent.entries) {
                 assertTrue(engine.isSampleLoaded(event), "Sample $event must be loaded")
             }
@@ -273,5 +273,92 @@ class ZombieShooterAudioTest {
         sink.release()
         assertTrue(sink.released)
         assertFalse(engine.status == ZombieGameStatus.READY)
+    }
+
+    @Test
+    fun bulletHitBloodDismembermentShieldRicochetAndGrenadeExplosionImpactWork() {
+        val eng = ZombieShooterEngine(Random(1337))
+        val loadout = ZombieLoadout(
+            selectedClass = ZombieClass.ASSAULT,
+            equippedWeapons = listOf(
+                ZombieWeaponDef.HVM_001_PISTOL,
+                ZombieWeaponDef.MIXMASTER_AR,
+                ZombieWeaponDef.SHOCKFIELD_PLASMA
+            )
+        )
+        eng.startNewRun(loadout = loadout, location = ZombieLocation.OUTPOST_7, seed = 1337L)
+        eng.zombies.clear()
+        eng.autoAimEnabled = false
+        eng.pointerAiming = false
+        eng.localPlayer.x = 460f
+        eng.localPlayer.y = 430f
+
+        // 1. Directional blood spray + limb severing on sustained rifle hits
+        val shambler = eng.spawnDebugZombie(ZombieKind.SHAMBLER, 580f, 430f, hpOverride = 220f)
+        shambler.angle = Math.PI.toFloat()
+        eng.aimInputX = 1f
+        eng.aimInputY = 0f
+        eng.manualFiring = true
+        val hitEvents = ArrayList<ZombieSoundEvent>()
+        var sawBloodOnHit = false
+        var sawSeveredArmAlive = false
+        repeat(40) {
+            hitEvents.addAll(eng.step(1f / 60f))
+            if (!shambler.dead && eng.particles.isNotEmpty()) sawBloodOnHit = true
+            if (!shambler.dead && shambler.lostArmCount > 0) sawSeveredArmAlive = true
+        }
+        eng.manualFiring = false
+        assertTrue(sawBloodOnHit, "Bullet hits must spawn directional blood spray particles while zombie is alive")
+        assertTrue(sawSeveredArmAlive, "Heavy/threshold hits must sever zombie arm while alive")
+        assertTrue(eng.gibs.isNotEmpty(), "Severed arm/gore must spawn flying SeveredGibEntity")
+        assertTrue(ZombieSoundEvent.DISMEMBER in hitEvents, "Dismemberment must emit DISMEMBER SFX")
+
+        // 2. Riot Shield frontal block emits SHIELD_RICOCHET and chips armor
+        eng.zombies.clear()
+        eng.bullets.clear()
+        val riot = eng.spawnDebugZombie(ZombieKind.RIOT_SHIELD, 560f, 430f, hpOverride = 300f)
+        riot.angle = Math.PI.toFloat() // facing player
+        eng.selectSlot(0) // pistol (non-piercing)
+        eng.manualFiring = true
+        val shieldEvents = ArrayList<ZombieSoundEvent>()
+        repeat(20) { shieldEvents.addAll(eng.step(1f / 60f)) }
+        eng.manualFiring = false
+        assertTrue(ZombieSoundEvent.SHIELD_RICOCHET in shieldEvents, "Riot shield frontal hit must emit SHIELD_RICOCHET")
+
+        // 3. Assault E activates 5.0s AP rounds, and Frag grenade detonation emits EXPLOSION, spawns crater + explosion effect + camera shake + solo hitStop + gibs
+        eng.zombies.clear()
+        eng.gibs.clear()
+        eng.decals.clear()
+        eng.explosions.clear()
+        eng.localPlayer.skillECooldown = 0f
+        assertTrue(eng.triggerSkillE(), "Assault E must activate 5.0s AP rounds")
+        assertTrue(eng.apAmmoTimer > 4.9f, "Assault AP timer must start at 5.0s")
+        eng.spawnDebugZombie(ZombieKind.SHAMBLER, 640f, 430f, hpOverride = 80f)
+        eng.spawnDebugZombie(ZombieKind.RUNNER, 652f, 444f, hpOverride = 60f)
+        eng.grenades.add(
+            ZombieShooterEngine.FragGrenade(
+                x = 640f,
+                y = 430f,
+                vx = 0f,
+                vy = 0f,
+                age = ZombieShooterEngine.FragGrenade.FUSE - 0.05f,
+                ownerIndex = 0,
+                damage = 280f
+            )
+        )
+        val blastEvents = ArrayList<ZombieSoundEvent>()
+        var sawHitStop = false
+        var peakShake = 0f
+        repeat(80) {
+            blastEvents.addAll(eng.step(1f / 60f))
+            if (eng.hitStopTimer > 0f) sawHitStop = true
+            if (eng.screenShake > peakShake) peakShake = eng.screenShake
+        }
+        assertTrue(ZombieSoundEvent.EXPLOSION in blastEvents, "Frag grenade must emit dedicated EXPLOSION sound")
+        assertTrue(eng.explosions.isNotEmpty() || eng.decals.any { it.isCrater }, "Frag grenade must spawn blast effect and scorched crater decal")
+        assertTrue(eng.decals.any { it.isCrater }, "Frag grenade must leave charred crater decal")
+        assertTrue(peakShake >= 0.65f, "Frag grenade must produce heavy camera shake, got $peakShake")
+        assertTrue(sawHitStop, "Solo frag grenade detonation must trigger brief impact hit-stop")
+        assertTrue(eng.gibs.size >= 4, "Explosive kill must violently gib zombies into limbs/chunks, got ${eng.gibs.size}")
     }
 }

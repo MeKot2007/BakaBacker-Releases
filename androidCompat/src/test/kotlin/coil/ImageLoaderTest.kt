@@ -300,4 +300,41 @@ class ImageLoaderTest {
         assertEquals(coil.request.CachePolicy.READ_ONLY, request.diskCachePolicy)
         assertEquals("hint", request.placeholderMemoryCacheKey)
     }
+
+    @Test
+    fun imageRequestStructuralEqualityMatchesCoilSemantics() {
+        val context = android.content.Context()
+        val first = ImageRequest.Builder(context)
+            .data("https://example.test/cover.jpg")
+            .crossfade(180)
+            .size(128, 128)
+            .build()
+        val same = ImageRequest.Builder(context)
+            .data("https://example.test/cover.jpg")
+            .crossfade(180)
+            .size(128, 128)
+            .build()
+        val diffUrl = ImageRequest.Builder(context)
+            .data("https://example.test/other.jpg")
+            .crossfade(180)
+            .size(128, 128)
+            .build()
+        val diffCrossfade = ImageRequest.Builder(context)
+            .data("https://example.test/cover.jpg")
+            .crossfade(0)
+            .size(128, 128)
+            .build()
+        val diffPolicy = ImageRequest.Builder(context)
+            .data("https://example.test/cover.jpg")
+            .crossfade(180)
+            .size(128, 128)
+            .memoryCachePolicy(coil.request.CachePolicy.DISABLED)
+            .build()
+
+        assertEquals(first, same)
+        assertEquals(first.hashCode(), same.hashCode())
+        assertNotEquals(first, diffUrl)
+        assertNotEquals(first, diffCrossfade)
+        assertNotEquals(first, diffPolicy)
+    }
 }

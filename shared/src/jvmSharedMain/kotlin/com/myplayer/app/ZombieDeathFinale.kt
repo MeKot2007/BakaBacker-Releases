@@ -41,7 +41,7 @@ data class FallenHeroSnapshot(
     val name: String,
     val isLocal: Boolean,
     val cls: ZombieClass,
-    val weapon: ZombieWeaponDef,
+    val weapon: ZombieWeaponDef?,
     val weaponTier: ZombieItemTier,
     val x: Float,
     val y: Float,
@@ -88,6 +88,12 @@ data class ZombieDeathFinaleSnapshot(
 
 // ==================== Состояние актёров финала (без покадровых аллокаций) ====================
 
+enum class FinaleLimbKind {
+    OTHER_ARM,
+    LEFT_LEG,
+    RIGHT_LEG
+}
+
 internal class FinaleArmIkState {
     var active: Boolean = false
     var shX: Float = 0f
@@ -110,6 +116,7 @@ internal class FinaleActorState(
     var x: Float = snap.x
     var y: Float = snap.y
     var angle: Float = snap.angle
+    val gait = WalkingPose()
     var walkPhase: Float = snap.walkPhase
     var bodyOffX: Float = 0f
     var bodyOffY: Float = 0f
@@ -232,8 +239,8 @@ class ZombieDeathFinalePlayer(
     private val obstacles: List<ZombieMapObstacle>
 ) {
     companion object {
-        const val DUAL_DURATION_SEC = 4.35f
-        const val SOLO_DURATION_SEC = 3.20f
+        const val DUAL_DURATION_SEC = 4.55f
+        const val SOLO_DURATION_SEC = 3.35f
         const val COLLAPSE_ONLY_DURATION_SEC = 1.75f
 
         const val DUAL_TEAR_TIME_SEC = 0.84f
@@ -242,17 +249,30 @@ class ZombieDeathFinalePlayer(
         const val SOLO_TEAR_TIME_SEC = 0.90f
 
         const val ARM_HALF_LEN = 14.8f
+        const val LEG_HALF_LEN = 13.6f
         const val GRIP_A_LOCAL_X = -ARM_HALF_LEN * 0.62f // ближний к плечу край рукава
         const val GRIP_B_LOCAL_X = ARM_HALF_LEN * 0.34f  // запястье перед крупной светлой перчаткой
 
-        private const val CUE_WEAPON_DROP = 1 shl 0
-        private const val CUE_ARM_TEAR = 1 shl 1
-        private const val CUE_TUG_STRAIN_1 = 1 shl 2
-        private const val CUE_TUG_STRAIN_2 = 1 shl 3
-        private const val CUE_GRIP_SNAP = 1 shl 4
-        private const val CUE_FEAST_BITE_1 = 1 shl 5
-        private const val CUE_FEAST_BITE_2 = 1 shl 6
-        private const val CUE_FEAST_BITE_3 = 1 shl 7
+        const val MAX_LIMB_TAKERS = 3
+        const val MAX_TORSO_FEEDERS = 3
+
+        private const val CUE_WEAPON_DROP = 1L shl 0
+        private const val CUE_ARM_TEAR = 1L shl 1
+        private const val CUE_TUG_STRAIN_1 = 1L shl 2
+        private const val CUE_TUG_STRAIN_2 = 1L shl 3
+        private const val CUE_GRIP_SNAP = 1L shl 4
+        private const val CUE_FEAST_BITE_1 = 1L shl 5
+        private const val CUE_FEAST_BITE_2 = 1L shl 6
+        private const val CUE_FEAST_BITE_3 = 1L shl 7
+
+        private val LIMB_STAGGER_PERMS = arrayOf(
+            floatArrayOf(-0.08f, 0.13f, 0.29f),
+            floatArrayOf(-0.08f, 0.29f, 0.13f),
+            floatArrayOf(0.13f, -0.08f, 0.29f),
+            floatArrayOf(0.13f, 0.29f, -0.08f),
+            floatArrayOf(0.29f, -0.08f, 0.13f),
+            floatArrayOf(0.29f, 0.13f, -0.08f)
+        )
 
         private val CANDIDATE_ANGLES = floatArrayOf(
             0f, 0.52f, -0.52f, 1.05f, -1.05f, 1.57f, -1.57f, 2.09f, -2.09f, 2.62f, -2.62f, 3.14159f
@@ -298,22 +318,33 @@ class ZombieDeathFinalePlayer(
     }
 
     val mode: ZombieDeathFinaleMode
+    private val baseDuration: Float
+    private val travelExtra: Float
     val durationSec: Float
+    private val limbTearTimes = FloatArray(3) { Float.POSITIVE_INFINITY }
+    internal val fragments = arrayOf(
+        FallenFragment(FinaleLimbKind.OTHER_ARM),
+        FallenFragment(FinaleLimbKind.LEFT_LEG),
+        FallenFragment(FinaleLimbKind.RIGHT_LEG)
+    )
     val winnerIndex: Int // 0 = первый захватчик (A), 1 = соперник (B), -1 = нет дуэли
     val armSide: Int // -1 = левая, +1 = правая
-    val tearTimeSec: Float
+    private val tearTimeSec: Float
+    val firstTear get() = tearTimeSec + travelExtra
 
     internal val primaryA: FinaleActorState?
     internal val primaryB: FinaleActorState?
+    internal val limbTakers: Array<FinaleActorState?> = arrayOfNulls(MAX_LIMB_TAKERS)
+    internal val torsoFeeders: List<FinaleActorState>
     internal val feeders: List<FinaleActorState>
     internal val allActors: List<FinaleActorState>
     val participatingZombieIds: Set<Int>
 
     internal val heroPose = FinaleHeroPoseState()
     internal val severedArm = FinaleSeveredArmState()
-    internal val droplets = Array(28) { FinaleDroplet() }
-    internal val stains = Array(4) { FinaleStain() }
-    private val cueOutScratch = ArrayList<ZombieFinaleSoundCue>(4)
+    internal val droplets = Array(112) { FinaleDroplet() }
+    internal val stains = Array(12) { FinaleStain() }
+    private val cueOutScratch = ArrayList<ZombieFinaleSoundCue>(6)
 
     var elapsedSec: Float = 0f
         private set
@@ -341,10 +372,10 @@ class ZombieDeathFinalePlayer(
             mode == ZombieDeathFinaleMode.COLLAPSE_ONLY -> ZombieDeathFinalePhase.COLLAPSE
             elapsedSec < 0.45f -> ZombieDeathFinalePhase.COLLAPSE
             mode == ZombieDeathFinaleMode.SOLO_FEAST ->
-                if (elapsedSec < SOLO_TEAR_TIME_SEC + 0.30f) ZombieDeathFinalePhase.GRAB_AND_TEAR
+                if (sceneTime(elapsedSec) < SOLO_TEAR_TIME_SEC + 0.30f) ZombieDeathFinalePhase.GRAB_AND_TEAR
                 else ZombieDeathFinalePhase.SNAP_AND_FEAST
-            elapsedSec < 1.35f -> ZombieDeathFinalePhase.GRAB_AND_TEAR
-            elapsedSec < 2.95f -> ZombieDeathFinalePhase.TUG_OF_WAR
+            sceneTime(elapsedSec) < 1.35f -> ZombieDeathFinalePhase.GRAB_AND_TEAR
+            sceneTime(elapsedSec) < 2.95f -> ZombieDeathFinalePhase.TUG_OF_WAR
             else -> ZombieDeathFinalePhase.SNAP_AND_FEAST
         }
 
@@ -376,12 +407,31 @@ class ZombieDeathFinalePlayer(
     private val aBaseHoldY: Float
     private val bBaseHoldX: Float
     private val bBaseHoldY: Float
-    private val feederTargetsX = FloatArray(3)
-    private val feederTargetsY = FloatArray(3)
-    private val feederAngles = FloatArray(3)
+    private val loserTorsoX: Float
+    private val loserTorsoY: Float
+    private val loserTorsoClear: Boolean
 
-    private var emittedCueMask = 0
-    private var dropletBurstMask = 0
+    // Геометрия 3 остальных конечностей (вторая рука, левая нога, правая нога): захват -> отрыв -> утаскивание -> поедание
+    private val limbTearX = FloatArray(3)
+    private val limbTearY = FloatArray(3)
+    private val limbTearAngle = FloatArray(3)
+    private val limbHalfLen = FloatArray(3)
+    private val limbStumpX = FloatArray(3)
+    private val limbStumpY = FloatArray(3)
+    private val limbGrabX = FloatArray(3)
+    private val limbGrabY = FloatArray(3)
+    private val limbDragX = FloatArray(3)
+    private val limbDragY = FloatArray(3)
+    private val limbGuardAngle = FloatArray(3)
+    private val limbGuardSign = FloatArray(3)
+
+    // Геометрия поедателей основной тушки (до 3 реальных зомби одновременно!)
+    private val torsoTargetX = FloatArray(MAX_TORSO_FEEDERS)
+    private val torsoTargetY = FloatArray(MAX_TORSO_FEEDERS)
+    private val torsoAngles = FloatArray(MAX_TORSO_FEEDERS)
+
+    private var emittedCueMask = 0L
+    private var dropletBurstMask = 0L
     private var dropletCursor = 0
     private var lastParticleT = 0f
 
@@ -422,7 +472,7 @@ class ZombieDeathFinalePlayer(
         for (z in snapshot.nearbyZombies) {
             if (z.hp <= 0f) continue
             val d = hypot(z.x - heroRestX, z.y - heroRestY)
-            if (d > 330f) continue
+            if (d > 165f) continue
             if (!isSegmentClear(z.x, z.y, heroRestX, heroRestY, 2f)) continue
             eligible.add(z)
         }
@@ -440,7 +490,7 @@ class ZombieDeathFinalePlayer(
             for (cand in eligible) {
                 if (cand.id == chosenA.id) continue
                 val d = hypot(cand.x - heroRestX, cand.y - heroRestY)
-                if (d > 310f) continue
+                if (d > 145f) continue
                 val angC = atan2(cand.y - heroRestY, cand.x - heroRestX)
                 val cosDiff = cos(angC - angA)
                 // Штраф за подход с того же самого угла; бонус за разнообразие архетипа
@@ -548,7 +598,7 @@ class ZombieDeathFinalePlayer(
         tugSpanA = bestSpanA
         tugSpanB = bestSpanB
 
-        durationSec = when (mode) {
+        baseDuration = when (mode) {
             ZombieDeathFinaleMode.DUAL_TUG_OF_WAR -> DUAL_DURATION_SEC
             ZombieDeathFinaleMode.SOLO_FEAST -> SOLO_DURATION_SEC
             ZombieDeathFinaleMode.COLLAPSE_ONLY -> COLLAPSE_ONLY_DURATION_SEC
@@ -605,7 +655,7 @@ class ZombieDeathFinalePlayer(
         bBaseHoldX = bhx
         bBaseHoldY = bhy
 
-        // Сборка актёров: 1..2 основных + до 3 фоновых поедателей
+        // Сборка актёров: 1..2 основных + до 3 утаскивателей конечностей + до 3 поедателей основной тушки (до 8 реальных зомби)
         val actorA = if (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY && chosenA != null) {
             FinaleActorState(chosenA, roleSlot = 0, isWinner = (winnerIndex == 0))
         } else null
@@ -613,47 +663,277 @@ class ZombieDeathFinalePlayer(
             FinaleActorState(chosenB, roleSlot = 1, isWinner = (winnerIndex == 1))
         } else null
 
-        val usedIds = HashSet<Int>(6)
+        val usedIds = HashSet<Int>(10)
         actorA?.let { usedIds.add(it.snap.id) }
         actorB?.let { usedIds.add(it.snap.id) }
 
-        val bgList = ArrayList<FinaleActorState>(3)
-        if (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY) {
-            // Распределяем до 3 фоновых зомби вокруг противоположной от перетягивания дуги тела героя
-            val awayFromTugAng = atan2(heroRestY - tugCenterY, heroRestX - tugCenterX)
-            val bgArcOffsets = floatArrayOf(0f, 0.92f, -0.92f)
-            val remaining = eligible
-                .filter { it.id !in usedIds && hypot(it.x - heroRestX, it.y - heroRestY) <= 290f }
-                .sortedBy { hypot(it.x - heroRestX, it.y - heroRestY) }
+        // Расчёт точных мировых точек отрыва для остальных 3 конечностей (нулевой скачок при отрыве!)
+        val cRest = cos(heroRestAngle)
+        val sRest = sin(heroRestAngle)
+        val pR = ZombieShooterEngine.PLAYER_RADIUS
+        val shOffY = when (h.cls) {
+            ZombieClass.ASSAULT -> pR * 0.56f
+            ZombieClass.MEDIC -> pR * 0.59f
+            ZombieClass.HEAVY -> pR * 0.72f
+        }
+        val otherSign = -armSide.toFloat()
+        for (i in 0 until MAX_LIMB_TAKERS) {
+            val sockLx: Float
+            val sockLy: Float
+            val tipLx: Float
+            val tipLy: Float
+            when (i) {
+                0 -> {
+                    // Вторая рука (соответствует drawFallenOperativeRig при collapse = 1f)
+                    sockLx = 0.08f * pR
+                    sockLy = otherSign * shOffY
+                    tipLx = 0.34f * pR
+                    tipLy = otherSign * 1.52f * pR
+                }
+                1 -> {
+                    // Левая нога (от бедра к ботинку)
+                    sockLx = -0.62f * pR
+                    sockLy = -0.68f * pR
+                    tipLx = -1.68f * pR
+                    tipLy = -0.68f * pR
+                }
+                else -> {
+                    // Правая нога (от бедра к ботинку)
+                    sockLx = -0.52f * pR
+                    sockLy = 0.53f * pR
+                    tipLx = -1.50f * pR
+                    tipLy = 0.53f * pR
+                }
+            }
+            val sockWx = heroRestX + sockLx * cRest - sockLy * sRest
+            val sockWy = heroRestY + sockLx * sRest + sockLy * cRest
+            val tipWx = heroRestX + tipLx * cRest - tipLy * sRest
+            val tipWy = heroRestY + tipLx * sRest + tipLy * cRest
+            limbStumpX[i] = sockWx
+            limbStumpY[i] = sockWy
+            limbTearX[i] = (sockWx + tipWx) * 0.5f
+            limbTearY[i] = (sockWy + tipWy) * 0.5f
+            limbTearAngle[i] = atan2(tipWy - sockWy, tipWx - sockWx)
+            limbHalfLen[i] = if (i == 0) {
+                (hypot(tipWx - sockWx, tipWy - sockWy) * 0.52f).coerceIn(11.5f, ARM_HALF_LEN)
+            } else {
+                LEG_HALF_LEN
+            }
+            fragments[i].halfLen = limbHalfLen[i]
+        }
 
-            for (cand in remaining) {
-                if (bgList.size >= 3) break
-                val slotIdx = bgList.size
-                val slotAng = awayFromTugAng + bgArcOffsets[slotIdx]
-                val standDist = ZombieShooterEngine.PLAYER_RADIUS + cand.radius * 0.92f + 5f
-                val tx = heroRestX + cos(slotAng) * standDist
-                val ty = heroRestY + sin(slotAng) * standDist
-                if (!isPointClear(tx, ty, cand.radius * 0.85f)) continue
-                if (!isSegmentClear(cand.x, cand.y, tx, ty, 2f)) continue
-                // Не загораживаем центр схватки за руку!
-                if (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR &&
-                    hypot(tx - tugCenterX, ty - tugCenterY) < cand.radius + 24f
-                ) continue
-                feederTargetsX[slotIdx] = tx
-                feederTargetsY[slotIdx] = ty
-                feederAngles[slotIdx] = atan2(heroRestY - ty, heroRestX - tx)
-                bgList.add(FinaleActorState(cand, roleSlot = 2 + slotIdx, isWinner = false))
-                usedIds.add(cand.id)
+        // Расширенный подбор живых врагов поблизости (до 250 ед. с прямой видимостью — без телепортов сквозь стены!)
+        val crowdPool = ArrayList<FinaleZombieSnapshot>(snapshot.nearbyZombies.size)
+        if (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY) {
+            for (z in snapshot.nearbyZombies) {
+                if (z.hp <= 0f || z.id in usedIds) continue
+                val d = hypot(z.x - heroRestX, z.y - heroRestY)
+                if (d > 250f) continue
+                if (!isSegmentClear(z.x, z.y, heroRestX, heroRestY, 2f)) continue
+                crowdPool.add(z)
+            }
+            crowdPool.sortBy { hypot(it.x - heroRestX, it.y - heroRestY) }
+        }
+
+        // 4а. Назначаем до 3 утаскивателей остальных конечностей (вторая рука, левая нога, правая нога)
+        val claimedDragX = FloatArray(MAX_LIMB_TAKERS)
+        val claimedDragY = FloatArray(MAX_LIMB_TAKERS)
+        val claimedDragR = FloatArray(MAX_LIMB_TAKERS)
+        var claimedDragCount = 0
+        val staggerPerm = LIMB_STAGGER_PERMS[(abs(mixSeed(seed, 83L)) % LIMB_STAGGER_PERMS.size.toLong()).toInt()]
+
+        if (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY && crowdPool.isNotEmpty()) {
+            for (i in 0 until MAX_LIMB_TAKERS) {
+                val outRawX = limbTearX[i] - heroRestX
+                val outRawY = limbTearY[i] - heroRestY
+                val outLen = hypot(outRawX, outRawY).coerceAtLeast(1f)
+                val baseOutAng = atan2(outRawY / outLen, outRawX / outLen)
+
+                // Ищем ближайшего доступного зомби к этой конечности
+                var picked: FinaleZombieSnapshot? = null
+                var pickedDist = Float.MAX_VALUE
+                for (cand in crowdPool) {
+                    if (cand.id in usedIds) continue
+                    val dToLimb = hypot(cand.x - limbTearX[i], cand.y - limbTearY[i])
+                    if (dToLimb < pickedDist) {
+                        pickedDist = dToLimb
+                        picked = cand
+                    }
+                }
+                if (picked == null) break
+
+                val zr = picked.radius
+                // Подбираем безопасный вектор оттаскивания (в сторону от тела и от коридора перетягивания!)
+                var bestGrabX = limbTearX[i] + cos(baseOutAng) * (zr * 1.18f)
+                var bestGrabY = limbTearY[i] + sin(baseOutAng) * (zr * 1.18f)
+                var bestDragX = bestGrabX + cos(baseOutAng) * 44f
+                var bestDragY = bestGrabY + sin(baseOutAng) * 44f
+                var bestDirAng = baseOutAng
+                var bestScore = -1f
+
+                for (angOff in CANDIDATE_ANGLES) {
+                    val dirAng = baseOutAng + angOff
+                    val dx = cos(dirAng)
+                    val dy = sin(dirAng)
+                    val gx = limbTearX[i] + dx * (zr * 1.16f + 4f)
+                    val gy = limbTearY[i] + dy * (zr * 1.16f + 4f)
+                    if (!isPointClear(gx, gy, zr * 0.85f)) continue
+                    if (!isSegmentClear(picked.x, picked.y, gx, gy, 2f)) continue
+                    if (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR &&
+                        hypot(gx - tugCenterX, gy - tugCenterY) < zr + 24f
+                    ) continue
+
+                    val maxPull = rayClearance(gx, gy, dx, dy, 58f, zr * 0.88f)
+                    if (maxPull < 22f) continue
+                    val pullDist = min(maxPull - 4f, 44f + seedFloat(seed, 97L + i * 13L) * 12f).coerceAtLeast(22f)
+                    val drx = gx + dx * pullDist
+                    val dry = gy + dy * pullDist
+                    if (!isPointClear(drx, dry, zr * 0.88f)) continue
+                    if (!isSegmentClear(gx, gy, drx, dry, 2f)) continue
+                    if (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR &&
+                        hypot(drx - tugCenterX, dry - tugCenterY) < zr + 36f
+                    ) continue
+
+                    var overlapsOther = false
+                    for (k in 0 until claimedDragCount) {
+                        if (hypot(drx - claimedDragX[k], dry - claimedDragY[k]) < zr + claimedDragR[k] + 18f) {
+                            overlapsOther = true
+                            break
+                        }
+                    }
+                    if (overlapsOther) continue
+
+                    val alignScore = max(0f, cos(angOff)) * 34f
+                    val tugClearBonus = if (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR) {
+                        min(32f, hypot(drx - tugCenterX, dry - tugCenterY) * 0.35f)
+                    } else 0f
+                    val score = pullDist + alignScore + tugClearBonus
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestGrabX = gx
+                        bestGrabY = gy
+                        bestDragX = drx
+                        bestDragY = dry
+                        bestDirAng = dirAng
+                    }
+                }
+
+                if (bestScore >= 0f) {
+                    limbGrabX[i] = bestGrabX
+                    limbGrabY[i] = bestGrabY
+                    limbDragX[i] = bestDragX
+                    limbDragY[i] = bestDragY
+                    val gSign = if (seedFloat(seed, 131L + i * 19L) < 0.5f) 1f else -1f
+                    limbGuardSign[i] = gSign
+                    // Разворачиваемся боком от центра тушки, прикрывая утащенную конечность и грызя её!
+                    limbGuardAngle[i] = (bestDirAng + PI.toFloat()) + gSign * (1.05f + seedFloat(seed, 149L + i * 7L) * 0.32f)
+                    val jitter = (seedFloat(seed, 163L + i * 11L) - 0.5f) * 0.05f
+                    limbTearTimes[i] = (tearTimeSec + staggerPerm[i] + jitter).coerceIn(0.72f, 1.22f)
+                    limbTakers[i] = FinaleActorState(picked, roleSlot = 2 + i, isWinner = false)
+                    usedIds.add(picked.id)
+                    claimedDragX[claimedDragCount] = bestDragX
+                    claimedDragY[claimedDragCount] = bestDragY
+                    claimedDragR[claimedDragCount] = zr
+                    claimedDragCount++
+                }
             }
         }
 
+        // 4б. Назначаем до 3 поедателей основной тушки (грызут корпус одновременно с разрывом конечностей!)
+        val torsoList = ArrayList<FinaleActorState>(MAX_TORSO_FEEDERS)
+        if (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY && crowdPool.isNotEmpty()) {
+            val awayFromTugAng = atan2(heroRestY - tugCenterY, heroRestX - tugCenterX)
+            val torsoArcCandidates = floatArrayOf(0f, 0.72f, -0.72f, 1.38f, -1.38f, 2.02f, -2.02f)
+            for (cand in crowdPool) {
+                if (torsoList.size >= MAX_TORSO_FEEDERS) break
+                if (cand.id in usedIds) continue
+                val zr = cand.radius
+                val standDist = pR + zr * 0.88f + 3f
+                var placed = false
+                for (arcOff in torsoArcCandidates) {
+                    val slotAng = awayFromTugAng + arcOff
+                    val tx = heroRestX + cos(slotAng) * standDist
+                    val ty = heroRestY + sin(slotAng) * standDist
+                    if (!isPointClear(tx, ty, zr * 0.82f)) continue
+                    if (!isSegmentClear(cand.x, cand.y, tx, ty, 2f)) continue
+                    if (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR &&
+                        hypot(tx - tugCenterX, ty - tugCenterY) < zr + 26f
+                    ) continue
+                    var overlaps = false
+                    for (k in 0 until torsoList.size) {
+                        if (hypot(tx - torsoTargetX[k], ty - torsoTargetY[k]) < (zr + torsoList[k].snap.radius) * 0.80f) {
+                            overlaps = true
+                            break
+                        }
+                    }
+                    if (overlaps) continue
+                    val idx = torsoList.size
+                    torsoTargetX[idx] = tx
+                    torsoTargetY[idx] = ty
+                    torsoAngles[idx] = atan2(heroRestY - ty, heroRestX - tx)
+                    torsoList.add(FinaleActorState(cand, roleSlot = 5 + idx, isWinner = false))
+                    usedIds.add(cand.id)
+                    placed = true
+                    break
+                }
+                if (!placed) continue
+            }
+        }
+
+        // Точка подхода проигравшего в споре к основной тушке после срыва хвата!
+        val loserSnap = if (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR) {
+            if (winnerIndex == 0) chosenB else chosenA
+        } else null
+        var computedLoserX = heroRestX
+        var computedLoserY = heroRestY
+        var computedLoserOk = false
+        if (loserSnap != null) {
+            val lr = loserSnap.radius
+            val standDist = pR + lr * 0.90f + 4f
+            val baseLoserAng = atan2((if (winnerIndex == 0) bBaseHoldY else aBaseHoldY) - heroRestY, (if (winnerIndex == 0) bBaseHoldX else aBaseHoldX) - heroRestX)
+            for (angOff in CANDIDATE_ANGLES) {
+                val ang = baseLoserAng + angOff
+                val lx = heroRestX + cos(ang) * standDist
+                val ly = heroRestY + sin(ang) * standDist
+                if (!isPointClear(lx, ly, lr * 0.85f)) continue
+                if (!isSegmentClear(heroRestX, heroRestY, lx, ly, 2f)) continue
+                var overlapsTorso = false
+                for (k in 0 until torsoList.size) {
+                    if (hypot(lx - torsoTargetX[k], ly - torsoTargetY[k]) < (lr + torsoList[k].snap.radius) * 0.72f) {
+                        overlapsTorso = true
+                        break
+                    }
+                }
+                if (overlapsTorso) continue
+                computedLoserX = lx
+                computedLoserY = ly
+                computedLoserOk = true
+                break
+            }
+        }
+        loserTorsoX = computedLoserX
+        loserTorsoY = computedLoserY
+        loserTorsoClear = computedLoserOk
+
+        val walkA = actorA?.let { hypot(it.x - agx, it.y - agy) / 66f } ?: 0f
+        val walkB = actorB?.let { hypot(it.x - bhx, it.y - bhy) / 68f } ?: 0f
+        travelExtra = max(0f, max(walkA - 0.56f, walkB - 0.84f)).coerceAtMost(0.40f)
+        durationSec = travelExtra + baseDuration
+
         primaryA = actorA
         primaryB = actorB
-        feeders = bgList
-        val combined = ArrayList<FinaleActorState>(5)
+        torsoFeeders = torsoList
+        val allFeeders = ArrayList<FinaleActorState>(MAX_LIMB_TAKERS + MAX_TORSO_FEEDERS)
+        for (i in 0 until MAX_LIMB_TAKERS) {
+            limbTakers[i]?.let { allFeeders.add(it) }
+        }
+        allFeeders.addAll(torsoList)
+        feeders = allFeeders
+
+        val combined = ArrayList<FinaleActorState>(2 + allFeeders.size)
         actorA?.let { combined.add(it) }
         actorB?.let { combined.add(it) }
-        combined.addAll(bgList)
+        combined.addAll(allFeeders)
         allActors = combined
         participatingZombieIds = usedIds
 
@@ -693,7 +973,7 @@ class ZombieDeathFinalePlayer(
         if (dt <= 0f) return cueOutScratch
         elapsedSec = (elapsedSec + dt).coerceAtMost(durationSec)
         evaluateAt(elapsedSec)
-        collectPhaseCues(elapsedSec, cueOutScratch)
+        collectPhaseCues(sceneTime(elapsedSec), cueOutScratch)
         stepDroplets(dt)
         return cueOutScratch
     }
@@ -704,20 +984,29 @@ class ZombieDeathFinalePlayer(
         val prev = elapsedSec
         elapsedSec = timeSec.coerceIn(0f, durationSec)
         evaluateAt(elapsedSec)
-        collectPhaseCues(elapsedSec, cueOutScratch)
+        collectPhaseCues(sceneTime(elapsedSec), cueOutScratch)
         val dt = (elapsedSec - prev).coerceIn(0f, 0.25f)
         if (dt > 0f) stepDroplets(dt)
         return cueOutScratch
     }
 
     private fun collectPhaseCues(t: Float, out: MutableList<ZombieFinaleSoundCue>) {
-        fun fireOnce(bit: Int, threshold: Float, cue: ZombieFinaleSoundCue) {
-            if (t >= threshold && (emittedCueMask and bit) == 0) {
+        fun fireOnce(bit: Long, threshold: Float, cue: ZombieFinaleSoundCue) {
+            if (t >= threshold && (emittedCueMask and bit) == 0L) {
                 emittedCueMask = emittedCueMask or bit
                 out.add(cue)
             }
         }
-        fireOnce(CUE_WEAPON_DROP, 0.14f, ZombieFinaleSoundCue.WEAPON_DROP)
+        if (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY) {
+            for (i in 0 until MAX_LIMB_TAKERS) {
+                if (limbTakers[i] != null) {
+                    fireOnce(1L shl (10 + i), limbTearTimes[i], ZombieFinaleSoundCue.ARM_TEAR)
+                }
+            }
+        }
+        if (snapshot.hero.weapon != null) {
+            fireOnce(CUE_WEAPON_DROP, sceneTime(0.14f), ZombieFinaleSoundCue.WEAPON_DROP)
+        }
         when (mode) {
             ZombieDeathFinaleMode.DUAL_TUG_OF_WAR -> {
                 fireOnce(CUE_ARM_TEAR, DUAL_TEAR_TIME_SEC, ZombieFinaleSoundCue.ARM_TEAR)
@@ -726,6 +1015,7 @@ class ZombieDeathFinalePlayer(
                 fireOnce(CUE_GRIP_SNAP, DUAL_SNAP_TIME_SEC, ZombieFinaleSoundCue.GRIP_SNAP)
                 fireOnce(CUE_FEAST_BITE_1, 3.24f, ZombieFinaleSoundCue.FEAST_BITE)
                 fireOnce(CUE_FEAST_BITE_2, 3.72f, ZombieFinaleSoundCue.FEAST_BITE)
+                fireOnce(CUE_FEAST_BITE_3, 4.18f, ZombieFinaleSoundCue.FEAST_BITE)
             }
             ZombieDeathFinaleMode.SOLO_FEAST -> {
                 fireOnce(CUE_ARM_TEAR, SOLO_TEAR_TIME_SEC, ZombieFinaleSoundCue.ARM_TEAR)
@@ -737,26 +1027,43 @@ class ZombieDeathFinalePlayer(
         }
     }
 
-    private fun emitDropletBurst(maskBit: Int, cx: Float, cy: Float, count: Int, dirAngle: Float, spread: Float, speed: Float) {
-        if ((dropletBurstMask and maskBit) != 0) return
+    private fun emitDropletBurst(
+        bitIndex: Int,
+        cx: Float,
+        cy: Float,
+        count: Int,
+        dirAngle: Float,
+        spread: Float,
+        speed: Float,
+        lifeScale: Float = 1f,
+        radiusScale: Float = 1f
+    ) {
+        val maskBit = 1L shl bitIndex
+        if ((dropletBurstMask and maskBit) != 0L) return
         dropletBurstMask = dropletBurstMask or maskBit
-        val n = count.coerceAtMost(10)
+        val n = count.coerceAtMost(20)
         for (i in 0 until n) {
             val d = droplets[dropletCursor]
             dropletCursor = (dropletCursor + 1) % droplets.size
-            val u = seedFloat(snapshot.eventSeed, (maskBit * 31 + i * 17).toLong())
-            val v = seedFloat(snapshot.eventSeed, (maskBit * 53 + i * 29).toLong())
+            val u = seedFloat(snapshot.eventSeed, (bitIndex * 67 + i * 17 + 5).toLong())
+            val v = seedFloat(snapshot.eventSeed, (bitIndex * 89 + i * 29 + 11).toLong())
+            val w = seedFloat(snapshot.eventSeed, (bitIndex * 43 + i * 37 + 19).toLong())
             val a = dirAngle + (u - 0.5f) * spread
-            val spd = speed * (0.45f + 0.75f * v)
+            val spd = speed * (0.42f + 0.88f * v)
             d.active = true
-            d.x = cx
-            d.y = cy
+            d.x = cx + cos(a) * (2f + 3f * w)
+            d.y = cy + sin(a) * (2f + 3f * w)
             d.vx = cos(a) * spd
             d.vy = sin(a) * spd
-            d.maxLife = 0.28f + 0.24f * v
+            d.maxLife = (0.38f + 0.40f * v) * lifeScale
             d.life = d.maxLife
-            d.radius = 2.0f + 2.2f * u
-            d.color = if (i % 3 == 0) Color(0xFFDC2626) else Color(0xFF881337)
+            d.radius = (2.1f + 2.7f * w) * radiusScale
+            d.color = when (i % 4) {
+                0 -> Color(0xFFEF4444)
+                1 -> Color(0xFFDC2626)
+                2 -> Color(0xFF991B1B)
+                else -> Color(0xFF7F1D1D)
+            }
         }
     }
 
@@ -770,7 +1077,7 @@ class ZombieDeathFinalePlayer(
             } else {
                 d.x += d.vx * dt
                 d.y += d.vy * dt
-                val drag = (1f - 5.2f * dt).coerceAtLeast(0.25f)
+                val drag = (1f - 3.4f * dt).coerceAtLeast(0.32f)
                 d.vx *= drag
                 d.vy *= drag
             }
@@ -780,14 +1087,19 @@ class ZombieDeathFinalePlayer(
 
     // ==================== Расчёт точных поз на любой момент t ====================
 
-    private fun evaluateAt(t: Float) {
+    // Stretch only the approach. Fall, grip, recoil and sound cues retain their own timing.
+    private fun sceneTime(time: Float) = if (time < .56f + travelExtra)
+        time * .56f / (.56f + travelExtra) else time - travelExtra
+
+    private fun evaluateAt(time: Float) {
+        val t = sceneTime(time)
         // 1. Герой: подламываются ноги, заваливается по импульсу, оружие выскальзывает
-        val collapseT = easeOutCubic(clamp01(t / 0.45f))
+        val collapseT = easeOutCubic(clamp01(time / 0.45f))
         heroPose.x = lerpF(heroStartX, heroRestX, collapseT)
         heroPose.y = lerpF(heroStartY, heroRestY, collapseT)
         heroPose.angle = lerpAngle(heroStartAngle, heroRestAngle, collapseT)
         heroPose.collapseFrac = collapseT
-        heroPose.legBuckle = easeOutCubic(clamp01(t / 0.28f))
+        heroPose.legBuckle = easeOutCubic(clamp01(time / 0.28f))
         heroPose.missingArmSide = armSide
         heroPose.armDetached = (mode != ZombieDeathFinaleMode.COLLAPSE_ONLY) && t >= tearTimeSec
 
@@ -803,45 +1115,48 @@ class ZombieDeathFinalePlayer(
         heroPose.intactArmAngle = atan2(haY - shY, haX - shX)
 
         // Оружие выскальзывает из рук на 0.08..0.46с
-        val wSlide = easeOutCubic(clamp01((t - 0.08f) / 0.38f))
-        heroPose.weaponDropped = t >= 0.08f
+        val wSlide = easeOutCubic(clamp01((time - 0.08f) / 0.38f))
+        heroPose.weaponDropped = snapshot.hero.weapon != null && time >= 0.08f
         heroPose.weaponX = lerpF(weaponStartX, weaponRestX, wSlide)
         heroPose.weaponY = lerpF(weaponStartY, weaponRestY, wSlide)
         heroPose.weaponAngle = lerpAngle(heroStartAngle, weaponRestAngle, wSlide)
 
-        // Пятно под телом героя (появляется мягко по мере падения)
+        // Пятно под телом героя (расширяется по мере падения и поедания тушки)
+        val hasTorsoFeast = torsoFeeders.isNotEmpty() || (mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR && t >= 3.60f)
         stains[0].active = true
         stains[0].x = heroRestX
         stains[0].y = heroRestY
-        stains[0].radius = 16f + 8f * smoothstep(0.15f, 1.15f, t)
-        stains[0].alpha = 0.44f * smoothstep(0.10f, 0.70f, t)
+        stains[0].radius = 16f + (if (hasTorsoFeast) 13f else 8f) * smoothstep(0.15f, 2.2f, t)
+        stains[0].alpha = (if (hasTorsoFeast) 0.56f else 0.44f) * smoothstep(0.10f, 0.70f, t)
         stains[0].color = Color(0xFF4C0A15)
 
-        // Пятно у места отрыва руки
+        // Пятно у места отрыва первой руки
         if (heroPose.armDetached) {
             stains[1].active = true
             stains[1].x = tearArmX
             stains[1].y = tearArmY
-            stains[1].radius = 10f + 5f * smoothstep(tearTimeSec, tearTimeSec + 0.5f, t)
-            stains[1].alpha = 0.56f * smoothstep(tearTimeSec, tearTimeSec + 0.18f, t)
+            stains[1].radius = 11f + 6f * smoothstep(tearTimeSec, tearTimeSec + 0.55f, t)
+            stains[1].alpha = 0.60f * smoothstep(tearTimeSec, tearTimeSec + 0.18f, t)
             stains[1].color = Color(0xFF6B0F1A)
         } else {
             stains[1].active = false
         }
+        for (sIdx in 2 until stains.size) stains[sIdx].active = false
 
-        // 2. Ветвление по режиму сцены
+        // 2. Ветвление по режиму сцены (первая рука + дуэль/соло)
         when (mode) {
-            ZombieDeathFinaleMode.DUAL_TUG_OF_WAR -> evaluateDualTugOfWar(t)
-            ZombieDeathFinaleMode.SOLO_FEAST -> evaluateSoloFeast(t)
+            ZombieDeathFinaleMode.DUAL_TUG_OF_WAR -> evaluateDualTugOfWar(min(t, baseDuration))
+            ZombieDeathFinaleMode.SOLO_FEAST -> evaluateSoloFeast(min(t, baseDuration))
             ZombieDeathFinaleMode.COLLAPSE_ONLY -> {
                 severedArm.active = false
             }
         }
 
-        // 3. Фоновые поедатели (до 3 реальных зомби поблизости, разведённые по ритму)
-        evaluateFeeders(t)
+        // 3. Почти одновременный разрыв и утаскивание остальных 3 конечностей + поедание основной тушки!
+        evaluateLimbTakers(min(t, baseDuration))
+        evaluateTorsoFeeders(min(t, baseDuration))
 
-        // 4. Плавная камера с приближением и удержанием героя + обоих участников в кадре даже у стены
+        // 4. Плавная камера с приближением и удержанием героя, дуэли и всех утаскивающих конечности в кадре
         updateFinaleCamera(t)
     }
 
@@ -853,10 +1168,10 @@ class ZombieDeathFinalePlayer(
 
         val tugAngle = atan2(tugAxisY, tugAxisX)
         val aAngleAtTear = atan2(tearArmY - aGrabSpotY, tearArmX - aGrabSpotX)
-        val bPrepAtTear = easeInOutCubic(clamp01((DUAL_TEAR_TIME_SEC - 0.25f) / 0.65f))
+        val bPrepAtTear = 1f
         val (bAtTearX, bAtTearY) = resolvePoint(
-            lerpF(b.snap.x, bBaseHoldX + tugAxisX * 26f, 0.42f * bPrepAtTear),
-            lerpF(b.snap.y, bBaseHoldY + tugAxisY * 26f, 0.42f * bPrepAtTear),
+            lerpF(b.snap.x, bBaseHoldX + tugAxisX, bPrepAtTear),
+            lerpF(b.snap.y, bBaseHoldY + tugAxisY, bPrepAtTear),
             b.snap.radius
         )
         val bAngleAtTear = lerpAngle(b.snap.angle, atan2(tearArmY - bAtTearY, tearArmX - bAtTearX), bPrepAtTear)
@@ -865,7 +1180,7 @@ class ZombieDeathFinalePlayer(
             // ===== Фаза 1–2а (0.00..0.84с): A продолжает последний удар -> прижимает героя -> хватает предплечье и тянет =====
             severedArm.active = false
 
-            val approachT = easeInOutCubic(clamp01(t / 0.56f))
+            val approachT = smoothstep(0f, .56f, t)
             a.x = lerpF(a.snap.x, aGrabSpotX, approachT)
             a.y = lerpF(a.snap.y, aGrabSpotY, approachT)
             a.angle = lerpAngle(a.snap.angle, atan2(heroPose.intactArmMidY - a.y, heroPose.intactArmMidX - a.x), easeOutCubic(clamp01(t / 0.45f)))
@@ -888,9 +1203,9 @@ class ZombieDeathFinalePlayer(
             }
 
             // B сначала настораживается и начинает заход с фланга, поворачивая голову за добычей
-            val bPrep = easeInOutCubic(clamp01((t - 0.25f) / 0.65f))
-            val bStageX = lerpF(b.snap.x, bBaseHoldX + tugAxisX * 26f, 0.42f * bPrep)
-            val bStageY = lerpF(b.snap.y, bBaseHoldY + tugAxisY * 26f, 0.42f * bPrep)
+            val bPrep = smoothstep(0f, DUAL_TEAR_TIME_SEC + travelExtra, elapsedSec)
+            val bStageX = lerpF(b.snap.x, bBaseHoldX + tugAxisX, bPrep)
+            val bStageY = lerpF(b.snap.y, bBaseHoldY + tugAxisY, bPrep)
             val (bsx, bsy) = resolvePoint(bStageX, bStageY, b.snap.radius)
             b.x = bsx
             b.y = bsy
@@ -903,7 +1218,7 @@ class ZombieDeathFinalePlayer(
         // ===== Рука оторвана! Единый визуальный объект в мире (t >= 0.84с) =====
         severedArm.active = true
         severedArm.side = armSide
-        emitDropletBurst(1 shl 0, tearArmX, tearArmY, 9, tugAngle + PI.toFloat(), 1.9f, 125f)
+        emitDropletBurst(0, tearArmX, tearArmY, 16, tugAngle + PI.toFloat(), 2.0f, 165f)
 
         if (t < DUAL_RIVAL_GRAB_SEC) {
             // ===== Фаза 2б (0.84..1.28с): A отшагивает с добычей, B бросается наперерез и цепляется за светлую перчатку =====
@@ -935,10 +1250,9 @@ class ZombieDeathFinalePlayer(
             a.walkPhase = a.snap.walkPhase + t * 6.5f
             solveDualGripHandsForActor(a, severedArm.gripAX, severedArm.gripAY, dualHands = (a.snap.kind != ZombieKind.RIOT_SHIELD), nearTop = true)
 
-            // B бросается наперерез (Бегун/Сталкер по кривой быстрее!) к концу с перчаткой gripB
-            val bSwift = if (b.snap.kind == ZombieKind.RUNNER || b.snap.kind == ZombieKind.STALKER) 1.18f else 1.0f
-            val lungeT = easeOutCubic(clamp01(((t - DUAL_TEAR_TIME_SEC) / (DUAL_RIVAL_GRAB_SEC - DUAL_TEAR_TIME_SEC)) * bSwift))
-            val curveOff = if (b.snap.kind == ZombieKind.RUNNER) sin(lungeT * PI.toFloat()) * 16f else 0f
+            // B завершает подход к перчатке.
+            val lungeT = smoothstep(DUAL_TEAR_TIME_SEC, DUAL_RIVAL_GRAB_SEC, t)
+            val curveOff = if (b.snap.kind == ZombieKind.RUNNER) sin(lungeT * PI.toFloat()) * 4f else 0f
             val bTargetX = bBaseHoldX + tugAxisX * (-tugSpanA * 0.42f * 0.88f) + perpX * (swayEnd * 0.4f)
             val bTargetY = bBaseHoldY + tugAxisY * (-tugSpanA * 0.42f * 0.88f) + perpY * (swayEnd * 0.4f)
             val bxRaw = lerpF(bAtTearX, bTargetX, lungeT) + perpX * curveOff
@@ -1110,9 +1424,9 @@ class ZombieDeathFinalePlayer(
         val snapArmX = tugCenterX + tugAxisX * snapShift + snapPerpX * snapSway
         val snapArmY = tugCenterY + tugAxisY * snapShift + snapPerpY * snapSway
         val snapArmAngle = tugAngle + (if (winnerIndex == 0) -13f else 15f) * (PI.toFloat() / 180f)
-        emitDropletBurst(1 shl 1, snapArmX, snapArmY, 8, tugAngle + (if (winSign > 0f) 0f else PI.toFloat()), 1.4f, 145f)
+        emitDropletBurst(1, snapArmX, snapArmY, 12, tugAngle + (if (winSign > 0f) 0f else PI.toFloat()), 1.55f, 165f)
 
-        val postT = clamp01((t - DUAL_SNAP_TIME_SEC) / (durationSec - DUAL_SNAP_TIME_SEC))
+        val postT = clamp01((t - DUAL_SNAP_TIME_SEC) / (baseDuration - DUAL_SNAP_TIME_SEC))
         val recoilT = easeOutCubic(clamp01((t - DUAL_SNAP_TIME_SEC) / 0.44f))
         val turnT = easeInOutCubic(clamp01((t - DUAL_SNAP_TIME_SEC - 0.14f) / 0.50f))
         val bitePhase = (t - (DUAL_SNAP_TIME_SEC + 0.30f)).coerceAtLeast(0f)
@@ -1158,46 +1472,78 @@ class ZombieDeathFinalePlayer(
         // Обе руки победителя держат оба края добычи без перекрещивания локтей (по левой/правой стороне взгляда!)
         solveWinnerCradleHands(winner, severedArm.gripAX, severedArm.gripAY, severedArm.gripBX, severedArm.gripBY)
 
-        // Пятно крови под победителем во время поедания
+        // Пятно крови и мелкие брызги под победителем во время поедания
         if (bitePhase > 0.15f) {
             stains[2].active = true
             stains[2].x = heldArmX
             stains[2].y = heldArmY
-            stains[2].radius = 8f + 5f * clamp01(bitePhase / 0.8f)
-            stains[2].alpha = 0.46f * clamp01(bitePhase / 0.4f)
+            stains[2].radius = 9f + 6f * clamp01(bitePhase / 0.85f)
+            stains[2].alpha = 0.52f * clamp01(bitePhase / 0.4f)
             stains[2].color = Color(0xFF6B0F1A)
         }
+        if (bitePhase >= 0.30f) emitDropletBurst(2, heldArmX, heldArmY, 4, winner.angle, 1.5f, 92f, lifeScale = 0.72f, radiusScale = 0.78f)
+        if (bitePhase >= 0.78f) emitDropletBurst(3, heldArmX, heldArmY, 4, winner.angle + 0.4f, 1.5f, 88f, lifeScale = 0.72f, radiusScale = 0.75f)
+        if (bitePhase >= 1.24f) emitDropletBurst(4, heldArmX, heldArmY, 4, winner.angle - 0.35f, 1.5f, 90f, lifeScale = 0.72f, radiusScale = 0.75f)
 
-        // Проигравший: по инерции отшатывается назад, затем тянется когтями вслед к добыче!
+        // Проигравший: отшатывается, на миг тянется за унесённой рукой, затем бросается грызть основную тушку героя!
         val loseBaseX = if (winnerIndex == 0) bBaseHoldX else aBaseHoldX
         val loseBaseY = if (winnerIndex == 0) bBaseHoldY else aBaseHoldY
         val loseStartX = loseBaseX + tugAxisX * (snapShift * 0.88f)
         val loseStartY = loseBaseY + tugAxisY * (snapShift * 0.88f)
         val loseSign = -winSign
-        val staggerBack = easeOutCubic(clamp01((t - DUAL_SNAP_TIME_SEC) / 0.36f))
-        val reachBack = easeInOutCubic(clamp01((t - DUAL_SNAP_TIME_SEC - 0.36f) / 0.62f))
-        val loseDisp = 24f * staggerBack - 10f * reachBack
-        val (lx, ly) = resolvePoint(loseStartX + tugAxisX * loseSign * loseDisp, loseStartY + tugAxisY * loseSign * loseDisp, loser.snap.radius)
-        loser.x = lx
-        loser.y = ly
-        loser.angle = atan2(curArmY - loser.y, curArmX - loser.x)
-        loser.bodyOffX = -0.34f * staggerBack * (1f - reachBack) + 0.22f * reachBack
-        loser.torsoTwistDeg = 18f * (1f - reachBack) * loseSign
-        loser.stepBrace = -0.95f * staggerBack * (1f - reachBack) + 0.55f * reachBack
+        val staggerBack = easeOutCubic(clamp01((t - DUAL_SNAP_TIME_SEC) / 0.34f))
+        val reachBack = easeInOutCubic(clamp01((t - DUAL_SNAP_TIME_SEC - 0.34f) / 0.28f))
+        val loseDisp = 22f * staggerBack - 8f * reachBack
+        val (stLx, stLy) = resolvePoint(loseStartX + tugAxisX * loseSign * loseDisp, loseStartY + tugAxisY * loseSign * loseDisp, loser.snap.radius)
+        val switchT = easeInOutCubic(clamp01((t - (DUAL_SNAP_TIME_SEC + 0.62f)) / 0.38f))
+        val torsoFeastPhase = (t - (DUAL_SNAP_TIME_SEC + 0.90f)).coerceAtLeast(0f)
+
         loser.holdingArm = false
         loser.grabbingGripIndex = -1
-        loser.walkPhase = loser.snap.walkPhase + t * 5.2f
 
-        // Тянется свободной рукой вслед за унесённой рукой (в пределах естественной досягаемости!)
-        if (reachBack > 0.08f) {
-            val maxReachTarget = loser.snap.radius * 1.45f
-            val dirToArmX = curArmX - loser.x
-            val dirToArmY = curArmY - loser.y
-            val distToArm = hypot(dirToArmX, dirToArmY).coerceAtLeast(1f)
-            val reachDist = min(distToArm * 0.82f, maxReachTarget)
-            val rx = loser.x + (dirToArmX / distToArm) * reachDist
-            val ry = loser.y + (dirToArmY / distToArm) * reachDist
-            solveZombieHandToWorld(loser, isLeft = (winnerIndex != 0), targetX = rx, targetY = ry, isNear = true)
+        if (loserTorsoClear && switchT > 0.01f) {
+            val (lx, ly) = resolvePoint(lerpF(stLx, loserTorsoX, switchT), lerpF(stLy, loserTorsoY, switchT), loser.snap.radius)
+            loser.x = lx
+            loser.y = ly
+            val lookArm = atan2(curArmY - loser.y, curArmX - loser.x)
+            val lookHero = atan2(heroPose.y - loser.y, heroPose.x - loser.x)
+            loser.angle = lerpAngle(lookArm, lookHero, smoothstep(0f, 0.75f, switchT))
+            val lChew = if (torsoFeastPhase > 0f) abs(sin(torsoFeastPhase * 6.8f + 0.6f)) else 0f
+            val lBite = lChew * lChew * smoothstep(0.65f, 1.0f, switchT)
+            loser.bodyOffX = 0.20f * (1f - switchT) + 0.18f * lBite
+            loser.headOffX = 0.16f + 0.24f * lBite
+            loser.crouchScale = 1f - 0.08f * smoothstep(0.55f, 1.0f, switchT)
+            loser.torsoTwistDeg = 9f * sin(torsoFeastPhase * 5.8f) * smoothstep(0.65f, 1.0f, switchT)
+            loser.jawOpen = lBite
+            loser.walkPhase = loser.snap.walkPhase + t * (if (switchT < 0.9f) 7.5f else 2.6f)
+            if (switchT >= 0.62f) {
+                val lpX = -sin(loser.angle) * 5.2f
+                val lpY = cos(loser.angle) * 5.2f
+                val tugPull = sin(torsoFeastPhase * 6.8f) * 2.2f
+                solveZombieHandToWorld(loser, isLeft = true, targetX = heroPose.x + lpX + cos(loser.angle) * tugPull, targetY = heroPose.y + lpY + sin(loser.angle) * tugPull, isNear = true)
+                solveZombieHandToWorld(loser, isLeft = false, targetX = heroPose.x - lpX - cos(loser.angle) * tugPull, targetY = heroPose.y - lpY - sin(loser.angle) * tugPull, isNear = true)
+            }
+            if (torsoFeastPhase >= 0.18f) emitDropletBurst(5, heroPose.x, heroPose.y, 4, loser.angle + PI.toFloat(), 1.6f, 88f, lifeScale = 0.72f, radiusScale = 0.78f)
+            if (torsoFeastPhase >= 0.54f) emitDropletBurst(6, heroPose.x, heroPose.y, 4, loser.angle + PI.toFloat() + 0.35f, 1.6f, 92f, lifeScale = 0.72f, radiusScale = 0.78f)
+        } else {
+            loser.x = stLx
+            loser.y = stLy
+            loser.angle = atan2(curArmY - loser.y, curArmX - loser.x)
+            loser.bodyOffX = -0.34f * staggerBack * (1f - reachBack) + 0.22f * reachBack
+            loser.torsoTwistDeg = 18f * (1f - reachBack) * loseSign
+            loser.stepBrace = -0.95f * staggerBack * (1f - reachBack) + 0.55f * reachBack
+            loser.walkPhase = loser.snap.walkPhase + t * 5.2f
+
+            if (reachBack > 0.08f) {
+                val maxReachTarget = loser.snap.radius * 1.45f
+                val dirToArmX = curArmX - loser.x
+                val dirToArmY = curArmY - loser.y
+                val distToArm = hypot(dirToArmX, dirToArmY).coerceAtLeast(1f)
+                val reachDist = min(distToArm * 0.82f, maxReachTarget)
+                val rx = loser.x + (dirToArmX / distToArm) * reachDist
+                val ry = loser.y + (dirToArmY / distToArm) * reachDist
+                solveZombieHandToWorld(loser, isLeft = (winnerIndex != 0), targetX = rx, targetY = ry, isNear = true)
+            }
         }
         // Подавление неиспользуемой переменной postT
         if (postT > 0.999f) {
@@ -1211,7 +1557,7 @@ class ZombieDeathFinalePlayer(
 
         if (t < SOLO_TEAR_TIME_SEC) {
             severedArm.active = false
-            val approachT = easeInOutCubic(clamp01(t / 0.56f))
+            val approachT = smoothstep(0f, .56f, t)
             a.x = lerpF(a.snap.x, aGrabSpotX, approachT)
             a.y = lerpF(a.snap.y, aGrabSpotY, approachT)
             a.angle = lerpAngle(a.snap.angle, atan2(heroPose.intactArmMidY - a.y, heroPose.intactArmMidX - a.x), easeOutCubic(clamp01(t / 0.45f)))
@@ -1232,7 +1578,7 @@ class ZombieDeathFinalePlayer(
         severedArm.active = true
         severedArm.side = armSide
         val pullBackAngle = atan2(aGrabSpotY - tearArmY, aGrabSpotX - tearArmX)
-        emitDropletBurst(1 shl 0, tearArmX, tearArmY, 8, pullBackAngle, 1.7f, 118f)
+        emitDropletBurst(0, tearArmX, tearArmY, 16, pullBackAngle, 1.9f, 155f)
 
         val stepT = easeOutCubic(clamp01((t - SOLO_TEAR_TIME_SEC) / 0.48f))
         val turnT = easeInOutCubic(clamp01((t - SOLO_TEAR_TIME_SEC - 0.25f) / 0.52f))
@@ -1269,24 +1615,199 @@ class ZombieDeathFinalePlayer(
             tension = 0.15f
         )
         solveWinnerCradleHands(a, severedArm.gripAX, severedArm.gripAY, severedArm.gripBX, severedArm.gripBY)
+        if (bitePhase > 0.12f) {
+            stains[2].active = true
+            stains[2].x = targetArmX
+            stains[2].y = targetArmY
+            stains[2].radius = 8f + 5f * clamp01(bitePhase / 0.8f)
+            stains[2].alpha = 0.48f * clamp01(bitePhase / 0.35f)
+            stains[2].color = Color(0xFF6B0F1A)
+        }
+        if (bitePhase >= 0.28f) emitDropletBurst(40, targetArmX, targetArmY, 4, a.angle, 1.5f, 88f, lifeScale = 0.72f, radiusScale = 0.78f)
+        if (bitePhase >= 0.88f) emitDropletBurst(41, targetArmX, targetArmY, 4, a.angle + 0.35f, 1.5f, 86f, lifeScale = 0.72f, radiusScale = 0.76f)
+        if (bitePhase >= 1.48f) emitDropletBurst(42, targetArmX, targetArmY, 4, a.angle - 0.35f, 1.5f, 90f, lifeScale = 0.72f, radiusScale = 0.76f)
     }
 
-    private fun evaluateFeeders(t: Float) {
-        for (i in feeders.indices) {
-            val f = feeders[i]
-            resetActorFrameDefaults(f)
-            val startDelay = 0.52f + i * 0.24f
-            val travelDur = 0.85f + i * 0.14f
-            val moveT = easeInOutCubic(clamp01((t - startDelay) / travelDur))
+    internal class FallenFragment(val kind: FinaleLimbKind) {
+        var active: Boolean = false
+        var age: Float = -1f
+        var x: Float = 0f
+        var y: Float = 0f
+        var angle: Float = 0f
+        var halfLen: Float = ZombieDeathFinalePlayer.ARM_HALF_LEN
+        var gripAX: Float = 0f
+        var gripAY: Float = 0f
+        var gripBX: Float = 0f
+        var gripBY: Float = 0f
+        var tensionFrac: Float = 0f
+        var dx: Float = 0f
+        var dy: Float = 0f
+        var spin: Float = 0f
+    }
 
-            val tx = feederTargetsX[i]
-            val ty = feederTargetsY[i]
-            // Лёгкое расталкивание соседей по разведённым фазам
-            val jostlePhase = t * (3.8f + i * 0.9f) + i * 2.1f
-            val arrived = smoothstep(0.82f, 1.0f, moveT)
-            val perpX = -sin(feederAngles[i])
-            val perpY = cos(feederAngles[i])
-            val jostle = sin(jostlePhase) * 2.6f * arrived
+    private fun setFragmentTransform(frag: FallenFragment, x: Float, y: Float, angle: Float, tension: Float) {
+        frag.x = x
+        frag.y = y
+        frag.angle = angle
+        frag.tensionFrac = tension
+        val c = cos(angle)
+        val s = sin(angle)
+        val gA = -frag.halfLen * 0.48f
+        val gB = frag.halfLen * 0.44f
+        frag.gripAX = x + c * gA
+        frag.gripAY = y + s * gA
+        frag.gripBX = x + c * gB
+        frag.gripBY = y + s * gB
+    }
+
+    private fun evaluateLimbTakers(t: Float) {
+        for (i in 0 until MAX_LIMB_TAKERS) {
+            val frag = fragments[i]
+            val actor = limbTakers[i]
+            if (actor == null) {
+                frag.active = false
+                frag.age = -1f
+                frag.dx = 0f
+                frag.dy = 0f
+                frag.spin = 0f
+                continue
+            }
+            resetActorFrameDefaults(actor)
+            val tearT = limbTearTimes[i]
+            val approachEnd = (tearT - 0.28f).coerceAtLeast(0.32f)
+
+            if (t < tearT) {
+                // Фаза подхода и напряжения: зомби хватает конечность обеими руками и тянет корпусом назад!
+                frag.active = false
+                frag.age = -1f
+                frag.dx = 0f
+                frag.dy = 0f
+                frag.spin = 0f
+
+                val approachT = smoothstep(0.04f, approachEnd, t)
+                val (px, py) = resolvePoint(lerpF(actor.snap.x, limbGrabX[i], approachT), lerpF(actor.snap.y, limbGrabY[i], approachT), actor.snap.radius)
+                actor.x = px
+                actor.y = py
+                val lookLimb = atan2(limbTearY[i] - actor.y, limbTearX[i] - actor.x)
+                actor.angle = lerpAngle(actor.snap.angle, lookLimb, clamp01(approachT * 1.25f))
+                actor.walkPhase = actor.snap.walkPhase + t * (if (actor.snap.kind == ZombieKind.RUNNER) 9.2f else 5.8f)
+
+                if (t >= approachEnd - 0.08f) {
+                    val strain = easeInOutCubic(clamp01((t - approachEnd) / (tearT - approachEnd).coerceAtLeast(0.12f)))
+                    actor.bodyOffX = -0.26f * strain
+                    actor.torsoTwistDeg = -16f * strain * limbGuardSign[i]
+                    actor.stepBrace = -0.78f * strain
+                    actor.crouchScale = 1f - 0.08f * strain
+                    solveDualGripHandsForActor(
+                        actor,
+                        limbTearX[i],
+                        limbTearY[i],
+                        dualHands = (actor.snap.kind != ZombieKind.RIOT_SHIELD),
+                        nearTop = true
+                    )
+                }
+                continue
+            }
+
+            // Конечность оторвана! Брызгаем сочными партиклами крови, утаскиваем в сторону в руках и грызём!
+            val age = t - tearT
+            frag.active = true
+            frag.age = age
+
+            val pullOutAngle = atan2(limbDragY[i] - limbStumpY[i], limbDragX[i] - limbStumpX[i])
+            emitDropletBurst(10 + i, limbStumpX[i], limbStumpY[i], 16, pullOutAngle, 1.95f, 168f)
+            emitDropletBurst(13 + i, limbTearX[i], limbTearY[i], 6, pullOutAngle + PI.toFloat(), 2.2f, 118f, lifeScale = 0.82f, radiusScale = 0.85f)
+
+            // Кровавое пятно на месте обрубка на теле героя
+            stains[3 + i].active = true
+            stains[3 + i].x = limbStumpX[i]
+            stains[3 + i].y = limbStumpY[i]
+            stains[3 + i].radius = 9.5f + 5.5f * smoothstep(0f, 0.45f, age)
+            stains[3 + i].alpha = 0.58f * smoothstep(0f, 0.16f, age)
+            stains[3 + i].color = Color(0xFF6B0F1A)
+
+            val dragDur = 0.78f
+            val dragT = easeInOutCubic(clamp01(age / dragDur))
+            val turnT = easeInOutCubic(clamp01((age - 0.52f) / 0.52f))
+            val bitePhase = (age - 0.74f).coerceAtLeast(0f)
+            val guardSign = limbGuardSign[i]
+
+            // Зомби отступает с добычей к своей точке трапезы (не бросает!)
+            val recoilBoost = sin(clamp01(age / 0.28f) * PI.toFloat()) * 4.5f
+            val rawX = lerpF(limbGrabX[i], limbDragX[i], dragT) + cos(pullOutAngle) * recoilBoost
+            val rawY = lerpF(limbGrabY[i], limbDragY[i], dragT) + sin(pullOutAngle) * recoilBoost
+            val (ax, ay) = resolvePoint(rawX, rawY, actor.snap.radius)
+            actor.x = ax
+            actor.y = ay
+
+            val faceStump = atan2(limbStumpY[i] - actor.y, limbStumpX[i] - actor.x)
+            actor.angle = lerpAngle(faceStump, limbGuardAngle[i], turnT)
+
+            val chewFreq = 5.8f + i * 0.95f
+            val biteWave = if (bitePhase > 0f) abs(sin(bitePhase * chewFreq + i * 1.4f)) else 0f
+            val biteSnap = biteWave * biteWave
+            actor.bodyOffX = -0.22f * (1f - turnT) + 0.16f * biteSnap
+            actor.headOffX = 0.16f + 0.26f * biteSnap
+            actor.jawOpen = biteSnap
+            actor.crouchScale = 1f - 0.08f * turnT
+            actor.torsoTwistDeg = -11f * guardSign * turnT + 9f * sin(bitePhase * chewFreq + i * 1.4f)
+            actor.stepBrace = -0.58f * (1f - turnT * 0.55f)
+            actor.holdingArm = true
+            actor.grabbingGripIndex = 2
+            actor.walkPhase = actor.snap.walkPhase + t * (if (dragT < 0.95f) 7.4f else 2.6f)
+
+            // Оторванная конечность плавно следует прямо в лапах и перед пастью зомби (нулевой скачок при отрыве!)
+            val mouthDist = actor.snap.radius * 1.18f
+            val heldX = actor.x + cos(actor.angle) * mouthDist
+            val heldY = actor.y + sin(actor.angle) * mouthDist
+            val heldAng = actor.angle + PI.toFloat() * 0.5f * guardSign
+            val carryBlend = easeInOutCubic(clamp01(age / 0.44f))
+            val curLimbX = lerpF(limbTearX[i], heldX, carryBlend)
+            val curLimbY = lerpF(limbTearY[i], heldY, carryBlend)
+            val curLimbAng = lerpAngle(limbTearAngle[i], heldAng, carryBlend)
+            setFragmentTransform(frag, curLimbX, curLimbY, curLimbAng, tension = 0.14f + 0.12f * biteSnap)
+            frag.dx = curLimbX - limbTearX[i]
+            frag.dy = curLimbY - limbTearY[i]
+            frag.spin = (curLimbAng - limbTearAngle[i]) * (180f / PI.toFloat())
+
+            // Обе руки зомби жёстко держат утащенную конечность (или свободная рука у щитоносца)
+            if (actor.snap.kind == ZombieKind.RIOT_SHIELD) {
+                solveZombieHandToWorld(actor, isLeft = false, targetX = frag.x, targetY = frag.y, isNear = true)
+            } else {
+                solveWinnerCradleHands(actor, frag.gripAX, frag.gripAY, frag.gripBX, frag.gripBY)
+            }
+
+            // Пятно крови и брызги на месте, куда зомби утащил и грызёт конечность
+            if (bitePhase > 0.12f) {
+                stains[6 + i].active = true
+                stains[6 + i].x = curLimbX
+                stains[6 + i].y = curLimbY
+                stains[6 + i].radius = 8f + 5.5f * clamp01(bitePhase / 0.95f)
+                stains[6 + i].alpha = 0.50f * clamp01(bitePhase / 0.40f)
+                stains[6 + i].color = Color(0xFF6B0F1A)
+            }
+            val biteBitBase = 20 + i * 3
+            if (bitePhase >= 0.26f) emitDropletBurst(biteBitBase, curLimbX, curLimbY, 4, actor.angle, 1.6f, 88f, lifeScale = 0.72f, radiusScale = 0.78f)
+            if (bitePhase >= 1.06f) emitDropletBurst(biteBitBase + 1, curLimbX, curLimbY, 4, actor.angle + 0.42f, 1.6f, 86f, lifeScale = 0.72f, radiusScale = 0.76f)
+            if (bitePhase >= 1.88f) emitDropletBurst(biteBitBase + 2, curLimbX, curLimbY, 4, actor.angle - 0.38f, 1.6f, 92f, lifeScale = 0.72f, radiusScale = 0.76f)
+        }
+    }
+
+    private fun evaluateTorsoFeeders(t: Float) {
+        for (i in torsoFeeders.indices) {
+            val f = torsoFeeders[i]
+            resetActorFrameDefaults(f)
+            val startDelay = 0.06f + i * 0.05f
+            val travelDur = max(0.36f, hypot(f.snap.x - torsoTargetX[i], f.snap.y - torsoTargetY[i]) / 135f).coerceAtMost(0.72f)
+            val moveT = smoothstep(startDelay, startDelay + travelDur, t)
+
+            val tx = torsoTargetX[i]
+            val ty = torsoTargetY[i]
+            val jostlePhase = t * (3.9f + i * 0.85f) + i * 2.1f
+            val arrived = smoothstep(0.76f, 1.0f, moveT)
+            val perpX = -sin(torsoAngles[i])
+            val perpY = cos(torsoAngles[i])
+            val jostle = sin(jostlePhase) * 2.4f * arrived
 
             val (fx, fy) = resolvePoint(
                 lerpF(f.snap.x, tx, moveT) + perpX * jostle,
@@ -1295,47 +1816,89 @@ class ZombieDeathFinalePlayer(
             )
             f.x = fx
             f.y = fy
-            f.angle = lerpAngle(f.snap.angle, feederAngles[i], clamp01(moveT * 1.25f))
-            f.walkPhase = f.snap.walkPhase + t * (if (arrived < 0.9f) 6.2f else 2.2f)
+            f.angle = lerpAngle(f.snap.angle, torsoAngles[i], clamp01(moveT * 1.25f))
+            f.walkPhase = f.snap.walkPhase + t * (if (arrived < 0.9f) 7.4f else 2.5f)
 
             if (arrived > 0.05f) {
-                val chew = abs(sin(t * (5.2f + i * 1.3f) + i * 1.7f))
+                val chewFreq = 5.4f + i * 1.15f
+                val chew = abs(sin(t * chewFreq + i * 1.7f))
                 val chewPeak = chew * chew * arrived
-                f.bodyOffX = 0.16f * chewPeak
-                f.headOffX = 0.16f + 0.22f * chewPeak
-                f.torsoTwistDeg = sin(jostlePhase) * 11f * arrived
+                f.bodyOffX = 0.18f * chewPeak
+                f.headOffX = 0.16f + 0.24f * chewPeak
+                f.crouchScale = 1f - 0.08f * arrived
+                f.torsoTwistDeg = sin(jostlePhase) * 12f * arrived
                 f.jawOpen = chewPeak
-                // Руки склоняются к корпусу/ногам павшего
-                val bodyOff = (i - 1) * 7f
+                // Обе когтистые руки впиваются в основную тушку героя и рвут её!
+                val bodyOff = (i - 1) * 6.5f
                 val reachX = heroPose.x + cos(heroPose.angle) * bodyOff
                 val reachY = heroPose.y + sin(heroPose.angle) * bodyOff
-                solveZombieHandToWorld(f, isLeft = true, targetX = reachX + perpX * 5f, targetY = reachY + perpY * 5f, isNear = false)
-                solveZombieHandToWorld(f, isLeft = false, targetX = reachX - perpX * 5f, targetY = reachY - perpY * 5f, isNear = false)
+                val tearPull = sin(t * chewFreq + i * 1.7f) * 2.4f * arrived
+                val nearHand = true
+                if (f.snap.kind == ZombieKind.RIOT_SHIELD) {
+                    solveZombieHandToWorld(
+                        f,
+                        isLeft = false,
+                        targetX = reachX - perpX * 4.5f - cos(f.angle) * tearPull,
+                        targetY = reachY - perpY * 4.5f - sin(f.angle) * tearPull,
+                        isNear = nearHand
+                    )
+                } else {
+                    solveZombieHandToWorld(
+                        f,
+                        isLeft = true,
+                        targetX = reachX + perpX * 5.2f + cos(f.angle) * tearPull,
+                        targetY = reachY + perpY * 5.2f + sin(f.angle) * tearPull,
+                        isNear = nearHand
+                    )
+                    solveZombieHandToWorld(
+                        f,
+                        isLeft = false,
+                        targetX = reachX - perpX * 5.2f - cos(f.angle) * tearPull,
+                        targetY = reachY - perpY * 5.2f - sin(f.angle) * tearPull,
+                        isNear = nearHand
+                    )
+                }
+
+                // Брызги и пятна крови от поедания основной тушки
+                val feastT = (t - (startDelay + travelDur)).coerceAtLeast(0f)
+                if (feastT > 0.18f) {
+                    stains[9 + i].active = true
+                    stains[9 + i].x = reachX + perpX * 4f
+                    stains[9 + i].y = reachY + perpY * 4f
+                    stains[9 + i].radius = 7f + 5f * clamp01(feastT / 1.4f)
+                    stains[9 + i].alpha = 0.44f * clamp01(feastT / 0.5f)
+                    stains[9 + i].color = Color(0xFF5E0B16)
+                }
+                val torsoBitBase = 30 + i * 3
+                if (feastT >= 0.32f) emitDropletBurst(torsoBitBase, reachX, reachY, 4, f.angle + PI.toFloat(), 1.7f, 92f, lifeScale = 0.72f, radiusScale = 0.80f)
+                if (feastT >= 1.26f) emitDropletBurst(torsoBitBase + 1, reachX, reachY, 4, f.angle + PI.toFloat() + 0.4f, 1.7f, 88f, lifeScale = 0.72f, radiusScale = 0.78f)
+                if (feastT >= 2.24f) emitDropletBurst(torsoBitBase + 2, reachX, reachY, 4, f.angle + PI.toFloat() - 0.35f, 1.7f, 95f, lifeScale = 0.72f, radiusScale = 0.78f)
             }
         }
     }
 
     private fun updateFinaleCamera(t: Float) {
         val initCam = snapshot.initialCamera
-        // Плавное приближение (1.0 -> ~1.68x для дуэли, ~1.56x для соло, ~1.26x для одиночного падения)
-        val maxZoom = when (mode) {
-            ZombieDeathFinaleMode.DUAL_TUG_OF_WAR -> 1.68f
-            ZombieDeathFinaleMode.SOLO_FEAST -> 1.56f
-            ZombieDeathFinaleMode.COLLAPSE_ONLY -> 1.26f
+        val hasLimbTakers = limbTakers.any { it != null }
+        val maxZoom = when {
+            hasLimbTakers -> 1.42f
+            mode == ZombieDeathFinaleMode.DUAL_TUG_OF_WAR -> 1.58f
+            mode == ZombieDeathFinaleMode.SOLO_FEAST -> 1.52f
+            else -> 1.26f
         }
         val zoomT = easeOutCubic(clamp01(t / 1.35f))
         var zoom = lerpF(1.0f, maxZoom, zoomT)
 
-        // Собираем ограничивающую рамку важных объектов (герой + оба основных участника + рука)
-        var minX = heroPose.x - 36f
-        var maxX = heroPose.x + 36f
-        var minY = heroPose.y - 36f
-        var maxY = heroPose.y + 36f
+        // Включаем в рамку камеры тушку, дуэль за руку, всех утаскивающих конечности и поедателей тушки!
+        var minX = heroPose.x - 40f
+        var maxX = heroPose.x + 40f
+        var minY = heroPose.y - 40f
+        var maxY = heroPose.y + 40f
         if (severedArm.active) {
-            minX = min(minX, severedArm.x - 28f)
-            maxX = max(maxX, severedArm.x + 28f)
-            minY = min(minY, severedArm.y - 28f)
-            maxY = max(maxY, severedArm.y + 28f)
+            minX = min(minX, severedArm.x - 30f)
+            maxX = max(maxX, severedArm.x + 30f)
+            minY = min(minY, severedArm.y - 30f)
+            maxY = max(maxY, severedArm.y + 30f)
         }
         primaryA?.let { a ->
             val pad = a.snap.radius + 32f
@@ -1351,10 +1914,33 @@ class ZombieDeathFinalePlayer(
             minY = min(minY, b.y - pad)
             maxY = max(maxY, b.y + pad)
         }
+        for (i in 0 until MAX_LIMB_TAKERS) {
+            limbTakers[i]?.let { lt ->
+                val pad = lt.snap.radius + 30f
+                minX = min(minX, lt.x - pad)
+                maxX = max(maxX, lt.x + pad)
+                minY = min(minY, lt.y - pad)
+                maxY = max(maxY, lt.y + pad)
+            }
+            val frag = fragments[i]
+            if (frag.active) {
+                minX = min(minX, frag.x - 26f)
+                maxX = max(maxX, frag.x + 26f)
+                minY = min(minY, frag.y - 26f)
+                maxY = max(maxY, frag.y + 26f)
+            }
+        }
+        for (tf in torsoFeeders) {
+            val pad = tf.snap.radius + 24f
+            minX = min(minX, tf.x - pad)
+            maxX = max(maxX, tf.x + pad)
+            minY = min(minY, tf.y - pad)
+            maxY = max(maxY, tf.y + pad)
+        }
 
-        // Гарантируем, что вся группа помещается в зуммированном кадре с полями даже у стены!
-        val neededW = (maxX - minX) * 1.28f
-        val neededH = (maxY - minY) * 1.28f
+        // Гарантируем, что вся стая и утащенные конечности помещаются в кадре с полями даже у стены!
+        val neededW = (maxX - minX) * 1.24f
+        val neededH = (maxY - minY) * 1.24f
         val maxAllowedZoomW = if (neededW > 1f) initCam.width / neededW else maxZoom
         val maxAllowedZoomH = if (neededH > 1f) initCam.height / neededH else maxZoom
         zoom = min(zoom, min(maxAllowedZoomW, maxAllowedZoomH).coerceIn(1.0f, maxZoom))

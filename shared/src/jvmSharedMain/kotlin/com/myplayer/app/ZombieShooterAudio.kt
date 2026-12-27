@@ -16,9 +16,9 @@ import kotlin.random.Random
  */
 enum class ZombieFinaleSoundCue(val fallbackEvent: ZombieSoundEvent) {
     WEAPON_DROP(ZombieSoundEvent.RELOAD),
-    ARM_TEAR(ZombieSoundEvent.PLAYER_HIT),
+    ARM_TEAR(ZombieSoundEvent.DISMEMBER),
     TUG_STRAIN(ZombieSoundEvent.DASH),
-    GRIP_SNAP(ZombieSoundEvent.HIT),
+    GRIP_SNAP(ZombieSoundEvent.DISMEMBER),
     FEAST_BITE(ZombieSoundEvent.HIT)
 }
 
@@ -221,6 +221,9 @@ class PlatformZombieSoundEngine(
         ZombieSoundEvent.SHOT_RIFLE -> 45L
         ZombieSoundEvent.SHOT_PISTOL, ZombieSoundEvent.SHOT_PLASMA -> 55L
         ZombieSoundEvent.SHOT_SHOTGUN, ZombieSoundEvent.SHOT_ROCKET -> 90L
+        ZombieSoundEvent.EXPLOSION -> 110L
+        ZombieSoundEvent.DISMEMBER -> 85L
+        ZombieSoundEvent.SHIELD_RICOCHET -> 60L
         ZombieSoundEvent.HIT -> 75L
         ZombieSoundEvent.KILL -> 95L
         ZombieSoundEvent.PLAYER_HIT -> 140L
@@ -237,6 +240,9 @@ class PlatformZombieSoundEngine(
 
     private fun volumeFor(event: ZombieSoundEvent): Float = when (event) {
         ZombieSoundEvent.HIT -> 0.58f
+        ZombieSoundEvent.SHIELD_RICOCHET -> 0.72f
+        ZombieSoundEvent.DISMEMBER -> 0.88f
+        ZombieSoundEvent.EXPLOSION -> 1.0f
         ZombieSoundEvent.SHOT_RIFLE -> 0.72f
         ZombieSoundEvent.SHOT_PISTOL, ZombieSoundEvent.SHOT_PLASMA -> 0.80f
         ZombieSoundEvent.SHOT_SHOTGUN, ZombieSoundEvent.SHOT_ROCKET -> 0.92f
@@ -245,19 +251,24 @@ class PlatformZombieSoundEngine(
     }
 
     private fun rateFor(event: ZombieSoundEvent): Float = when {
-        event.isShot || event == ZombieSoundEvent.HIT || event == ZombieSoundEvent.KILL ->
+        event.isShot || event == ZombieSoundEvent.HIT || event == ZombieSoundEvent.KILL ||
+            event == ZombieSoundEvent.DISMEMBER || event == ZombieSoundEvent.SHIELD_RICOCHET ->
             0.94f + random.nextFloat() * 0.12f
+        event == ZombieSoundEvent.EXPLOSION ->
+            0.93f + random.nextFloat() * 0.10f
         else -> 1.0f
     }
 
     internal fun priorityFor(event: ZombieSoundEvent): Int = when (event) {
         ZombieSoundEvent.PLAYER_HIT,
+        ZombieSoundEvent.EXPLOSION,
         ZombieSoundEvent.BOSS_ROAR,
         ZombieSoundEvent.WAVE_CLEAR,
         ZombieSoundEvent.LEVEL_UP,
         ZombieSoundEvent.GAME_OVER,
         ZombieSoundEvent.REVIVE -> 3
         ZombieSoundEvent.SKILL,
+        ZombieSoundEvent.DISMEMBER,
         ZombieSoundEvent.SHOT_ROCKET,
         ZombieSoundEvent.SHOT_SHOTGUN -> 2
         else -> 1
@@ -281,7 +292,10 @@ class PlatformZombieSoundEngine(
             ZombieSoundEvent.WAVE_CLEAR to R.raw.zs_sfx_wave_clear,
             ZombieSoundEvent.LEVEL_UP to R.raw.zs_sfx_level_up,
             ZombieSoundEvent.REVIVE to R.raw.zs_sfx_revive,
-            ZombieSoundEvent.GAME_OVER to R.raw.zs_sfx_game_over
+            ZombieSoundEvent.GAME_OVER to R.raw.zs_sfx_game_over,
+            ZombieSoundEvent.EXPLOSION to R.raw.zs_sfx_explosion,
+            ZombieSoundEvent.DISMEMBER to R.raw.zs_sfx_dismember,
+            ZombieSoundEvent.SHIELD_RICOCHET to R.raw.zs_sfx_shield_ricochet
         )
     }
 }

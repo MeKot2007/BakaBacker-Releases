@@ -784,6 +784,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
     var isSnakeOpen by remember { mutableStateOf(false) }
     var isDurakOpen by remember { mutableStateOf(false) }
     var isZombieOpen by remember { mutableStateOf(false) }
+    var zombieInitialTab by remember { mutableStateOf(ZombieScreenTab.LOBBY) }
     var isNamelessDeityOpen by remember { mutableStateOf(false) }
     var isVisualNovelOpen by remember { mutableStateOf(false) }
     var isGachaOpen by remember { mutableStateOf(false) }
@@ -2313,7 +2314,9 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                 onSelectGameTheme = viewModel::selectGameTheme,
                 onSelectGameSecondaryTheme = viewModel::selectGameSecondaryTheme,
                 onTogglePlayPause = viewModel::togglePlayPause,
-                onSkipNext = viewModel::skipNext
+                onSkipNext = viewModel::skipNext,
+                initialTab = zombieInitialTab,
+                onSkipPrevious = viewModel::skipPrevious
             ) { isZombieOpen = false }
         }
 
@@ -2600,8 +2603,10 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             val soloScrollState = rememberScrollState()
             val multiScrollState = rememberScrollState()
             val communityScrollState = rememberScrollState()
-            val swipeTracker = remember(isArcadeDialogOpen) { ArcadeSecretSwipeTracker() }
+            val bossSwipeTracker = remember(isArcadeDialogOpen) { ArcadeSecretSwipeTracker() }
+            val novelSwipeTracker = remember(isArcadeDialogOpen) { ArcadeSecretSwipeTracker() }
             var secretBossSwipeCount by remember(isArcadeDialogOpen) { mutableIntStateOf(0) }
+            var secretNovelSwipeCount by remember(isArcadeDialogOpen) { mutableIntStateOf(0) }
             val arcadeScope = rememberCoroutineScope()
             val density = LocalDensity.current
             val arcadeHaptic = LocalHapticFeedback.current
@@ -2622,18 +2627,18 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
             fun multiplayerOnlineCount(gameKey: String): Int = playersByGame?.get(gameKey) ?: 0
             val totalOnlineGamesPlayers = remember(playersByGame) {
                 val m = playersByGame ?: return@remember 0
-                (m["DURAK"] ?: 0) + (m["CHESS"] ?: 0) + (m["CHECKERS"] ?: 0) + (m["BATTLESHIP"] ?: 0)
+                (m["DURAK"] ?: 0) + (m["CHESS"] ?: 0) + (m["CHECKERS"] ?: 0) + (m["BATTLESHIP"] ?: 0) + (m["ZOMBIE"] ?: 0)
             }
             val swipeThresholdPx = with(density) { 42.dp.toPx() }
             val arcadeDialogBg = AlertDialogDefaults.containerColor
 
             fun registerBottomUpwardSwipe(deltaUpPx: Float) {
-                if (swipeTracker.onUpwardOverscroll(deltaUpPx, swipeThresholdPx)) {
-                    secretBossSwipeCount = swipeTracker.swipeCount
+                if (bossSwipeTracker.onUpwardOverscroll(deltaUpPx, swipeThresholdPx)) {
+                    secretBossSwipeCount = bossSwipeTracker.swipeCount
                     arcadeHaptic.performHapticFeedback(
-                        if (swipeTracker.isUnlocked) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
+                        if (bossSwipeTracker.isUnlocked) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
                     )
-                    if (swipeTracker.isUnlocked) {
+                    if (bossSwipeTracker.isUnlocked) {
                         arcadeScope.launch {
                             delay(90)
                             soloScrollState.animateScrollTo(soloScrollState.maxValue)
@@ -2642,24 +2647,43 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                 }
             }
 
-            val arcadeNestedScroll = remember(swipeTracker, swipeThresholdPx, soloScrollState) {
+            fun registerTopDownwardSwipe(deltaDownPx: Float) {
+                if (novelSwipeTracker.onDownwardOverscroll(deltaDownPx, swipeThresholdPx)) {
+                    secretNovelSwipeCount = novelSwipeTracker.swipeCount
+                    arcadeHaptic.performHapticFeedback(
+                        if (novelSwipeTracker.isUnlocked) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
+                    )
+                    if (novelSwipeTracker.isUnlocked) {
+                        arcadeScope.launch {
+                            delay(90)
+                            soloScrollState.animateScrollTo(0)
+                        }
+                    }
+                }
+            }
+
+            val arcadeNestedScroll = remember(bossSwipeTracker, novelSwipeTracker, swipeThresholdPx, soloScrollState) {
                 object : NestedScrollConnection {
                     override fun onPostScroll(
                         consumed: Offset,
                         available: Offset,
                         source: NestedScrollSource
                     ): Offset {
-                        if (source == NestedScrollSource.UserInput &&
-                            available.y < 0f &&
-                            soloScrollState.value >= (soloScrollState.maxValue - 8).coerceAtLeast(0)
-                        ) {
-                            registerBottomUpwardSwipe(-available.y)
+                        if (source == NestedScrollSource.UserInput) {
+                            if (available.y < 0f &&
+                                soloScrollState.value >= (soloScrollState.maxValue - 8).coerceAtLeast(0)
+                            ) {
+                                registerBottomUpwardSwipe(-available.y)
+                            } else if (available.y > 0f && soloScrollState.value <= 8) {
+                                registerTopDownwardSwipe(available.y)
+                            }
                         }
                         return Offset.Zero
                     }
 
                     override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                        swipeTracker.onGestureEnd()
+                        bossSwipeTracker.onGestureEnd()
+                        novelSwipeTracker.onGestureEnd()
                         return Velocity.Zero
                     }
                 }
@@ -2866,33 +2890,41 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         .nestedScroll(arcadeNestedScroll)
                                         .pointerInput(isArcadeDialogOpen) {
                                             awaitEachGesture {
-                                                var prevY: Float? = null
+                                                var prevPos: Offset? = null
                                                 while (true) {
                                                     val event = awaitPointerEvent(PointerEventPass.Final)
                                                     val pressed = event.changes.firstOrNull { it.pressed }
                                                     if (pressed == null) {
-                                                        swipeTracker.onGestureEnd()
+                                                        bossSwipeTracker.onGestureEnd()
+                                                        novelSwipeTracker.onGestureEnd()
                                                         break
                                                     }
-                                                    val curY = pressed.position.y
-                                                    val last = prevY
+                                                    val curPos = pressed.position
+                                                    val last = prevPos
                                                     if (last != null && soloScrollState.maxValue == 0) {
-                                                        val dyUp = last - curY
-                                                        if (dyUp > 0f) {
-                                                            registerBottomUpwardSwipe(dyUp)
+                                                        val dx = curPos.x - last.x
+                                                        val dyUp = last.y - curPos.y
+                                                        if (abs(dyUp) >= abs(dx)) {
+                                                            if (dyUp > 0f) {
+                                                                registerBottomUpwardSwipe(dyUp)
+                                                            } else if (dyUp < 0f) {
+                                                                registerTopDownwardSwipe(-dyUp)
+                                                            }
                                                         }
                                                     }
-                                                    prevY = curY
+                                                    prevPos = curPos
                                                 }
                                             }
                                         }
                                         .verticalScroll(soloScrollState)
                                 ) {
-                                    CompactGameItem(icon = Icons.Rounded.MenuBook, title = "Визуальная новелла", subtitle = "Baka Backer • 5 дней • 7 концовок") {
-                                        GachaManager.recordMiniGamePlayed(context)
-                                        isArcadeDialogOpen = false; isVisualNovelOpen = true
+                                    if (secretNovelSwipeCount >= ArcadeSecretSwipeTracker.REQUIRED_SWIPES) {
+                                        CompactGameItem(icon = Icons.Rounded.MenuBook, title = "Визуальная новелла", subtitle = "Baka Backer • 5 дней • 7 концовок") {
+                                            GachaManager.recordMiniGamePlayed(context)
+                                            isArcadeDialogOpen = false; isVisualNovelOpen = true
+                                        }
+                                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
                                     }
-                                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
                                     CompactGameItem(icon = Icons.Rounded.Piano, title = "Baka Sekai (4K)", subtitle = "Ритм-игра • 4 клавиши • 4 сложности") {
                                         GachaManager.recordMiniGamePlayed(context)
                                         isArcadeDialogOpen = false; isSekaiOpen = true
@@ -2917,11 +2949,6 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                         GachaManager.recordMiniGamePlayed(context)
                                         isArcadeDialogOpen = false; isSnakeOpen = true
                                     }
-                                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-                                    CompactGameItem(iconRes = SharedR.drawable.ic_game_arcade, title = "Зомби-шутер", subtitle = "3 класса • 4 карты • 8 видов оружия") {
-                                        GachaManager.recordMiniGamePlayed(context)
-                                        isArcadeDialogOpen = false; isZombieOpen = true
-                                    }
                                     if (secretBossSwipeCount >= ArcadeSecretSwipeTracker.REQUIRED_SWIPES) {
                                         HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
                                         CompactGameItem(icon = Icons.Rounded.QuestionMark, title = "Безымянное Б▓ж░ство", subtitle = "Секретный босс • Награда: тема GLITCH") {
@@ -2933,7 +2960,7 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                 1 -> Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(max = 290.dp)
+                                        .heightIn(max = if (adaptive.isTabletLayout && adaptive.heightDp >= 600.dp) 344.dp else 290.dp)
                                         .verticalScroll(multiScrollState),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
@@ -3008,6 +3035,22 @@ private fun PlayerRootScreen(viewModel: PlayerViewModel, uiState: PlayerUiState)
                                             GachaManager.recordMiniGamePlayed(context)
                                             isArcadeDialogOpen = false; isBattleshipOpen = true
                                         }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OnlineGameGridCard(
+                                            iconRes = SharedR.drawable.ic_game_arcade,
+                                            title = "Зомби-шутер",
+                                            gameKey = "ZOMBIE",
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            GachaManager.recordMiniGamePlayed(context)
+                                            zombieInitialTab = ZombieScreenTab.LOBBY
+                                            isArcadeDialogOpen = false; isZombieOpen = true
+                                        }
+                                        Spacer(Modifier.weight(1f))
                                     }
                                 }
 

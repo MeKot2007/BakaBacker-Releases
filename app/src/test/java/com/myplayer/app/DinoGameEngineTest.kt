@@ -177,6 +177,35 @@ class DinoGameEngineTest {
     }
 
     @Test
+    fun `arcade secret swipe tracker requires 5 distinct downward swipes to unlock top visual novel`() {
+        val novelTracker = ArcadeSecretSwipeTracker()
+        val bossTracker = ArcadeSecretSwipeTracker()
+        assertFalse(novelTracker.isUnlocked)
+
+        // Один длинный свайп вниз считается только 1 раз и не затрагивает нижний трекер босса
+        assertTrue(novelTracker.onDownwardOverscroll(110f, 80f))
+        assertFalse(novelTracker.onDownwardOverscroll(200f, 80f))
+        assertEquals(1, novelTracker.swipeCount)
+        assertEquals(0, bossTracker.swipeCount)
+        novelTracker.onGestureEnd()
+
+        repeat(3) {
+            assertFalse(novelTracker.onDownwardOverscroll(30f, 80f))
+            assertTrue(novelTracker.onDownwardOverscroll(55f, 80f))
+            novelTracker.onGestureEnd()
+        }
+        assertEquals(4, novelTracker.swipeCount)
+        assertFalse(novelTracker.isUnlocked)
+
+        assertTrue(novelTracker.onDownwardOverscroll(85f, 80f))
+        novelTracker.onGestureEnd()
+        assertEquals(5, novelTracker.swipeCount)
+        assertTrue(novelTracker.isUnlocked)
+        assertFalse(bossTracker.isUnlocked)
+        assertFalse(novelTracker.onDownwardOverscroll(100f, 80f))
+    }
+
+    @Test
     fun `single tap jump comfortably clears widest and tallest 3-large-cactus cluster even at base speed`() {
         val engine = DinoGameEngine(Random(55))
         engine.restart()

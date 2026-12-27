@@ -27,7 +27,9 @@ import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import coil.ImageLoader
+import coil.decode.DataSource
 import coil.imageLoader
+import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageRequest
 import coil.request.SuccessResult
@@ -115,32 +117,53 @@ fun AsyncImage(
     val painterHolder = remember(request) { AsyncImagePainter() }
 
     // «Мгновенная» подсказка из кэша по placeholderMemoryCacheKey — видна, пока грузится полная версия.
-    val placeholderCachedPainter: Painter? = remember(request) {
+    val placeholderCachedPainter: Painter? = remember(request, imageLoader) {
         val key = request.placeholderMemoryCacheKey ?: return@remember null
         val cached = imageLoader.memoryCache.getValue(key) ?: return@remember null
         staticPainter(cached.value, filterQuality)
     }
-    var state by remember(request) {
+    // Синхронное попадание в кэш памяти (как в Coil 2): картинка доступна с первого кадра
+    // без вспышки Loading и без лишнего перезапуска корутины.
+    val memoryCachedSuccess: AsyncImagePainter.State.Success? = remember(request, imageLoader) {
+        if (!request.memoryCachePolicy.readEnabled) return@remember null
+        val key = request.effectiveMemoryCacheKey() ?: return@remember null
+        val cached = imageLoader.memoryCache.getValue(key) ?: return@remember null
+        val result = SuccessResult(
+            request = request,
+            drawable = cached.value,
+            memoryCacheKey = MemoryCache.Key(key),
+            dataSource = DataSource.MEMORY_CACHE,
+            isPlaceholderMemoryCacheKeySet = request.placeholderMemoryCacheKey != null,
+            isSampled = false
+        )
+        AsyncImagePainter.State.Success(result, staticPainter(cached.value, filterQuality))
+    }
+    var state by remember(request, imageLoader) {
         mutableStateOf<AsyncImagePainter.State>(
-            AsyncImagePainter.State.Loading(placeholderCachedPainter ?: placeholder)
+            memoryCachedSuccess ?: AsyncImagePainter.State.Loading(placeholderCachedPainter ?: placeholder)
         )
     }
     SideEffect { painterHolder.state = state }
 
     val scope = rememberCoroutineScope()
-    DisposableEffect(request) {
-        val job = scope.launch {
-            val result = imageLoader.execute(request)
-            state = when (result) {
-                is SuccessResult -> AsyncImagePainter.State.Success(
-                    result,
-                    staticPainter(result.drawable, filterQuality)
-                )
-                is ErrorResult -> AsyncImagePainter.State.Error(result, error ?: fallback)
+    DisposableEffect(request, imageLoader) {
+        if (memoryCachedSuccess != null && request.listener == null) {
+            onState?.invoke(memoryCachedSuccess)
+            onDispose { }
+        } else {
+            val job = scope.launch {
+                val result = imageLoader.execute(request)
+                state = when (result) {
+                    is SuccessResult -> AsyncImagePainter.State.Success(
+                        result,
+                        staticPainter(result.drawable, filterQuality)
+                    )
+                    is ErrorResult -> AsyncImagePainter.State.Error(result, error ?: fallback)
+                }
+                onState?.invoke(state)
             }
-            onState?.invoke(state)
+            onDispose { job.cancel() }
         }
-        onDispose { job.cancel() }
     }
 
     val transformed = transform(state)

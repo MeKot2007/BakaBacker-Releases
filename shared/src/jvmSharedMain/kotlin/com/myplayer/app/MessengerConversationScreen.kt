@@ -124,6 +124,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -240,7 +241,9 @@ fun MessengerConversationScreen(
     var showGameInviteDialog by remember { mutableStateOf(false) }
     var showChatInfoSheet by remember { mutableStateOf(false) }
     var unseenBelowCount by remember(chatId) { mutableIntStateOf(0) }
-    var lastSeenTopId by remember(chatId) { mutableIntStateOf(0) }
+    var lastSeenTopKey by remember(chatId) { mutableStateOf<String?>(null) }
+    var wasNearBottomBeforeUpdate by remember(chatId) { mutableStateOf(true) }
+    var isAutoScrolling by remember(chatId) { mutableStateOf(false) }
     val selectedMessages = remember(messages, selectedMessageIds) {
         if (selectedMessageIds.isEmpty()) emptyList()
         else messages.filter { it.id > 0 && it.id in selectedMessageIds }.sortedBy { it.createdAt }
@@ -302,20 +305,68 @@ fun MessengerConversationScreen(
             MessengerViewModel.loadOlderMessages(chatId)
         }
     }
-    // Отслеживание новых сообщений, когда пользователь пролистал историю вверх
-    LaunchedEffect(messages.firstOrNull()?.id, isScrolledUp) {
-        val newestId = messages.firstOrNull { it.id > 0 }?.id ?: 0
+    val newestTopKey = messages.firstOrNull()?.stableKey
+    val newestServerId = messages.firstOrNull { it.id > 0 }?.id ?: 0
+    // Фиксируем, находился ли пользователь у низа ленты ДО прихода нового сообщения
+    LaunchedEffect(listState.firstVisibleItemIndex, newestTopKey, isAutoScrolling) {
+        if (newestTopKey == lastSeenTopKey && !isAutoScrolling) {
+            wasNearBottomBeforeUpdate = listState.firstVisibleItemIndex <= 2
+        }
+    }
+    // Когда пользователь вернулся к низу ленты вручную — сбрасываем счётчик и отмечаем прочитанным
+    LaunchedEffect(isScrolledUp, newestServerId) {
         if (!isScrolledUp) {
             unseenBelowCount = 0
-            if (newestId > 0) {
-                lastSeenTopId = newestId
-                if (!state.isGuest) {
-                    MessengerViewModel.markChatRead(chatId, newestId)
+            wasNearBottomBeforeUpdate = true
+            if (newestServerId > 0 && !state.isGuest) {
+                MessengerViewModel.markChatRead(chatId, newestServerId)
+            }
+        }
+    }
+    // Умный автоскролл как в Telegram: у низа ленты плавно прокручиваем к новому сообщению,
+    // а если пользователь читает историю выше — не мешаем и наращиваем бейдж на кнопке «↓»
+    LaunchedEffect(newestTopKey) {
+        val topKey = newestTopKey ?: return@LaunchedEffect
+        val prevKey = lastSeenTopKey
+        if (prevKey == null) {
+            lastSeenTopKey = topKey
+            unseenBelowCount = 0
+            if (!isScrolledUp && newestServerId > 0 && !state.isGuest) {
+                MessengerViewModel.markChatRead(chatId, newestServerId)
+            }
+            return@LaunchedEffect
+        }
+        if (topKey == prevKey) return@LaunchedEffect
+
+        val addedCount = messages.indexOfFirst { it.stableKey == prevKey }
+        lastSeenTopKey = topKey
+        if (addedCount <= 0) return@LaunchedEffect
+
+        val isOwnSending = messages.firstOrNull()?.let {
+            it.senderId == state.myUserId && !state.isGuest && it.sendStatus == MessageSendStatus.SENDING
+        } == true
+        val shouldAutoScroll = wasNearBottomBeforeUpdate || !isScrolledUp || isOwnSending
+        if (shouldAutoScroll) {
+            unseenBelowCount = 0
+            if (newestServerId > 0 && !state.isGuest) {
+                MessengerViewModel.markChatRead(chatId, newestServerId)
+            }
+            if (!listState.isScrollInProgress) {
+                isAutoScrolling = true
+                try {
+                    // Ждём кадр, чтобы LazyColumn завершил сдвиг якоря после вставки новых элементов сверху
+                    withFrameNanos { }
+                    if (!listState.isScrollInProgress &&
+                        (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)
+                    ) {
+                        listState.animateScrollToItem(0)
+                    }
+                } finally {
+                    isAutoScrolling = false
                 }
             }
-        } else if (newestId > lastSeenTopId && lastSeenTopId > 0) {
-            unseenBelowCount++
-            lastSeenTopId = newestId
+        } else {
+            unseenBelowCount += addedCount
         }
     }
     // Автоснятие подсветки при переходе к цитате
@@ -1430,8 +1481,11 @@ fun MessengerConversationScreen(
                     ) { fullscreenPhotoState = null },
                 contentAlignment = Alignment.Center
             ) {
+                val fullscreenImageRequest = remember(context, url) {
+                    ImageRequest.Builder(context).data(url).crossfade(180).build()
+                }
                 AsyncImage(
-                    model = ImageRequest.Builder(context).data(url).crossfade(180).build(),
+                    model = fullscreenImageRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize().padding(12.dp)
@@ -2093,8 +2147,11 @@ private fun TelegramMessageBubble(
                                     onLongClick = onLongPressBubble
                                 )
                         ) {
+                            val photoRequest = remember(context, fullUrl) {
+                                ImageRequest.Builder(context).data(fullUrl).crossfade(180).build()
+                            }
                             AsyncImage(
-                                model = ImageRequest.Builder(context).data(fullUrl).crossfade(180).build(),
+                                model = photoRequest,
                                 contentDescription = "Фото",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -2440,8 +2497,11 @@ private fun TrackAttachmentCard(
                 ) {
                     val hasCover = resolvedArtUrl.isNotBlank() || artBmp != null
                     if (resolvedArtUrl.isNotBlank()) {
+                        val trackCoverRequest = remember(context, resolvedArtUrl) {
+                            ImageRequest.Builder(context).data(resolvedArtUrl).crossfade(140).build()
+                        }
                         AsyncImage(
-                            model = ImageRequest.Builder(context).data(resolvedArtUrl).crossfade(140).build(),
+                            model = trackCoverRequest,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

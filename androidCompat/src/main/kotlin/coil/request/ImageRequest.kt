@@ -66,6 +66,50 @@ class ImageRequest internal constructor(builder: Builder) {
         return if (w > 0 || h > 0) "$dataKey|$w|$h" else "$dataKey|original"
     }
 
+    /**
+     * Структурное сравнение запросов (как в Coil 2): без него пересозданный на рекомпозиции
+     * `ImageRequest.Builder(context).data(url)...build()` всегда считается новым объектом,
+     * сбрасывает `remember(request)` в `AsyncImage` в Loading и вызывает непрерывное моргание.
+     */
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ImageRequest) return false
+        return context == other.context &&
+            data == other.data &&
+            memoryCacheKey == other.memoryCacheKey &&
+            placeholderMemoryCacheKey == other.placeholderMemoryCacheKey &&
+            size == other.size &&
+            scale == other.scale &&
+            crossfadeMillis == other.crossfadeMillis &&
+            allowHardware == other.allowHardware &&
+            allowRgb565 == other.allowRgb565 &&
+            memoryCachePolicy == other.memoryCachePolicy &&
+            diskCachePolicy == other.diskCachePolicy &&
+            placeholder == other.placeholder &&
+            error == other.error &&
+            fallback == other.fallback &&
+            listener == other.listener
+    }
+
+    override fun hashCode(): Int {
+        var result = context.hashCode()
+        result = 31 * result + (data?.hashCode() ?: 0)
+        result = 31 * result + (memoryCacheKey?.hashCode() ?: 0)
+        result = 31 * result + (placeholderMemoryCacheKey?.hashCode() ?: 0)
+        result = 31 * result + size.hashCode()
+        result = 31 * result + scale.hashCode()
+        result = 31 * result + crossfadeMillis
+        result = 31 * result + allowHardware.hashCode()
+        result = 31 * result + allowRgb565.hashCode()
+        result = 31 * result + memoryCachePolicy.hashCode()
+        result = 31 * result + diskCachePolicy.hashCode()
+        result = 31 * result + (placeholder?.hashCode() ?: 0)
+        result = 31 * result + (error?.hashCode() ?: 0)
+        result = 31 * result + (fallback?.hashCode() ?: 0)
+        result = 31 * result + (listener?.hashCode() ?: 0)
+        return result
+    }
+
     /** Колбэки состояний загрузки (аналог coil.request.Listener). */
     internal class Listener(
         val onStart: (() -> Unit)?,

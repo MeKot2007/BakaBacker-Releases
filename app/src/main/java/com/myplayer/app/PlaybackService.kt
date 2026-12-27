@@ -12,11 +12,14 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -57,8 +60,16 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.myplayer.app.shared.R as SharedR
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -1689,10 +1700,24 @@ private class SeamlessDualDeckPlayer private constructor(
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
+    private val closeCommand = SessionCommand(CUSTOM_ACTION_CLOSE_PLAYER, Bundle.EMPTY)
+    private val closeButton: CommandButton by lazy {
+        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+            .setCustomIconResId(SharedR.drawable.ic_notif_close)
+            .setDisplayName("Закрыть плеер")
+            .setSessionCommand(closeCommand)
+            .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
+            .setEnabled(true)
+            .build()
+    }
 
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        // При паузе сразу снимаем foreground-статус (без 10-минутного таймаута Media3),
+        // чтобы уведомление свободно убиралось свайпом, и не держим уведомление для пустого/остановленного плеера.
+        setForegroundServiceTimeoutMs(0L)
+        setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER)
         EqualizerManager.ensureInitialized(this)
         HiFiAudioEngine.ensureInitialized(this)
         YandexMusicManager.ensureInitialized(this)
@@ -1751,17 +1776,76 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val sessionCallback = object : MediaSession.Callback {
+            override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo
+            ): MediaSession.ConnectionResult {
+                val defaults = super.onConnect(session, controller)
+                val sessionCommands = defaults.availableSessionCommands
+                    .buildUpon()
+                    .add(closeCommand)
+                    .build()
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                    .setAvailableSessionCommands(sessionCommands)
+                    .setAvailablePlayerCommands(defaults.availablePlayerCommands)
+                    .setMediaButtonPreferences(listOf(closeButton))
+                    .build()
+            }
+
+            override fun onCustomCommand(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                customCommand: SessionCommand,
+                args: Bundle
+            ): ListenableFuture<SessionResult> {
+                if (customCommand.customAction == CUSTOM_ACTION_CLOSE_PLAYER) {
+                    dismissAndStopPlayback()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                return super.onCustomCommand(session, controller, customCommand, args)
+            }
+        }
+
         mediaSession = MediaSession.Builder(this, player)
             .setSessionActivity(openAppPi)
+            .setCallback(sessionCallback)
+            .setMediaButtonPreferences(listOf(closeButton))
             .build()
         PlayerWidgetUpdater.syncFromPlayer(this, player, immediate = true)
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.getBooleanExtra(MediaNotification.NOTIFICATION_DISMISSED_EVENT_KEY, false) == true) {
+            dismissAndStopPlayback()
+            return START_NOT_STICKY
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
+
+    private fun dismissAndStopPlayback() {
+        val player = mediaSession?.player
+        if (player != null) {
+            runCatching { player.pause() }
+            runCatching { player.stop() }
+            runCatching { player.clearMediaItems() }
+            PlayerWidgetUpdater.syncFromPlayer(this, player, immediate = true)
+        }
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching {
+            NotificationManagerCompat.from(this)
+                .cancel(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID)
+        }
+        pauseAllPlayersAndStopSelf()
+    }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+            dismissAndStopPlayback()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -1775,6 +1859,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     companion object {
+        const val CUSTOM_ACTION_CLOSE_PLAYER = "com.myplayer.app.action.CLOSE_PLAYER"
+
         @Volatile
         var activeInstance: PlaybackService? = null
 

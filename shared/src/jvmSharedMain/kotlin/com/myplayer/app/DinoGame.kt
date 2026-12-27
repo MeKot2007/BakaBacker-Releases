@@ -118,7 +118,8 @@ private const val KEY_DINO_SAVED_LAST_PTERO = "dino_saved_last_ptero"
 private const val KEY_DINO_SAVED_OBSTACLES = "dino_saved_obstacles"
 
 /**
- * Трекер 5 последовательных свайпов вверх у нижней границы списка игр для открытия секретного босса.
+ * Трекер 5 последовательных свайпов за границу списка игр для открытия секретной игры
+ * (вверх у нижней границы — секретный босс, вниз у верхней границы — визуальная новелла).
  */
 class ArcadeSecretSwipeTracker {
     companion object {
@@ -133,7 +134,7 @@ class ArcadeSecretSwipeTracker {
     val isUnlocked: Boolean
         get() = swipeCount >= REQUIRED_SWIPES
 
-    fun onUpwardOverscroll(deltaPx: Float, thresholdPx: Float): Boolean {
+    fun onOverscroll(deltaPx: Float, thresholdPx: Float): Boolean {
         if (isUnlocked || deltaPx <= 0f || countedThisGesture) return false
         accumPx += deltaPx
         if (accumPx >= thresholdPx.coerceAtLeast(8f)) {
@@ -143,6 +144,12 @@ class ArcadeSecretSwipeTracker {
         }
         return false
     }
+
+    fun onUpwardOverscroll(deltaPx: Float, thresholdPx: Float): Boolean =
+        onOverscroll(deltaPx, thresholdPx)
+
+    fun onDownwardOverscroll(deltaPx: Float, thresholdPx: Float): Boolean =
+        onOverscroll(deltaPx, thresholdPx)
 
     fun onGestureEnd() {
         accumPx = 0f

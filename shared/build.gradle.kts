@@ -103,6 +103,9 @@ kotlin {
             implementation(libs.androidx.core.ktx)
             implementation("androidx.datastore:datastore-preferences:1.1.1")
         }
+        getByName("desktopTest").dependencies {
+            runtimeOnly(compose.desktop.currentOs)
+        }
         getByName("desktopMain").dependencies {
             implementation(libs.org.json)
             // На Desktop роль Android API играет модуль совместимости

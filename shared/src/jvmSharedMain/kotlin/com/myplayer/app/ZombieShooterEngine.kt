@@ -4,13 +4,41 @@ import androidx.compose.ui.graphics.Color
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
+
+/** Неизменяемый снимок здоровья активного босса (единый источник правды для верхней полосы и проверок). */
+data class ZombieBossHudSnapshot(
+    val id: Int,
+    val bossType: ZombieBossType,
+    val hp: Int,
+    val maxHp: Int,
+    val hpFraction: Float,
+    val phase2: Boolean
+)
+
+/** Неизменяемый снимок состояния союзника для панели отряда (реактивен в Compose без мутабельных ссылок). */
+data class ZombieSquadMateHudState(
+    val peerId: String,
+    val slotNumber: Int,
+    val name: String,
+    val playerClass: ZombieClass,
+    val hp: Int,
+    val maxHp: Int,
+    val shield: Int,
+    val maxShield: Int,
+    val alive: Boolean,
+    val downed: Boolean,
+    val bleedoutSec: Int,
+    val reviveProgress: Float
+)
 
 /**
  * Детерминированный 60 FPS игровой движок «Зомби-шутера» (SAS 4-вдохновлённый).
@@ -33,7 +61,63 @@ class ZombieShooterEngine(
         const val REVIVE_CHANNEL_SEC = 2.5f
         const val REVIVE_RANGE = 68f
         const val MAX_ACTIVE_ZOMBIES = 56
+        const val MAX_GIBS = 48
+        const val MAX_EXPLOSIONS = 12
+        const val FIST_REACH = 64f
+        const val FIST_ARC_COS = 0.20f
+        const val FIST_COOLDOWN = 0.34f
+        const val FIST_BASE_DAMAGE = 34f
+        const val FIST_KNOCKBACK = 185f
+        const val FIST_STUN_SEC = 0.18f
+        val AP_TRACER_COLOR = Color(0xFFFFD84D)
+        private const val CAMERA_FOLLOW_RATE = 11f
+        const val LIMB_LEFT_ARM_LOST = 1 shl 0
+        const val LIMB_RIGHT_ARM_LOST = 1 shl 1
+        const val LIMB_ARMOR_DAMAGED = 1 shl 2
+        const val LIMB_HEAD_DAMAGED = 1 shl 3
         private val STEER_OFFSETS = floatArrayOf(0.65f, -0.65f, 1.25f, -1.25f, 1.75f, -1.75f)
+
+        fun deterministicPoolSeed(x: Float, y: Float, radius: Float): Int =
+            (x.roundToInt() * 73856093) xor (y.roundToInt() * 19349663) xor (radius.roundToInt() * 83492791)
+
+        /** Единый коэффициент роста при появлении и сжатия при затухании лужи для коллизий и рендера. */
+        fun acidPoolVisualScale(age: Float, maxLife: Float): Float {
+            val safeMax = maxLife.coerceAtLeast(0.25f)
+            val rem = (safeMax - age).coerceAtLeast(0f)
+            fun ease(t: Float): Float {
+                val x = t.coerceIn(0f, 1f)
+                return x * x * (3f - 2f * x)
+            }
+            return ease(age / .38f) * ease(rem / .70f)
+        }
+
+        /** Единый органический контур кислотной лужи (3 гармоники), совпадающий у хитбокса и Canvas. */
+        fun acidPoolRadiusAt(baseRadius: Float, angleRad: Float, seed: Int): Float {
+            val p1 = (seed and 0xFF) * 0.02454f
+            val p2 = ((seed ushr 8) and 0xFF) * 0.02454f
+            val p3 = ((seed ushr 16) and 0xFF) * 0.02454f
+            val harmonic = 1f +
+                0.13f * sin(3f * angleRad + p1) +
+                0.08f * cos(5f * angleRad - p2) +
+                0.045f * sin(7f * angleRad + p3)
+            return baseRadius * harmonic.coerceIn(0.76f, 1.24f)
+        }
+
+        /** Точная проверка попадания точки в активную границу органической лужи (учёт спавна и затухания). */
+        fun isPointInsideHazardPool(px: Float, py: Float, pool: HazardPoolEntity): Boolean {
+            if (pool.life <= 0.08f) return false
+            val age = (pool.maxLife - pool.life).coerceAtLeast(0f)
+            val scale = acidPoolVisualScale(age, pool.maxLife)
+            if (scale <= 0.15f) return false
+            val dx = px - pool.x
+            val dy = py - pool.y
+            val maxR = pool.radius * 1.25f * scale
+            val dSq = dx * dx + dy * dy
+            if (dSq > maxR * maxR) return false
+            val ang = atan2(dy, dx)
+            val contourR = acidPoolRadiusAt(pool.radius, ang, pool.seed) * scale
+            return dSq <= contourR * contourR
+        }
 
         internal data class ZombieAttackSpec(
             val windupSec: Float,
@@ -62,6 +146,7 @@ class ZombieShooterEngine(
         private val SPEC_STALKER_POUNCE = ZombieAttackSpec(0.42f, 0.38f, 0.32f, 0f, 1.85f, 0.35f, 18f, 0.15f, 2.45f, 0.50f, 0.65f, true)
         private val SPEC_NECRO_SWIPE = ZombieAttackSpec(0.34f, 0.11f, 0.46f, 1.66f, 1.88f, 0.35f, 14f, 0.20f, 0.25f, 0.55f, 0.55f, true, alternatesSide = true)
         private val SPEC_NECRO_CAST = ZombieAttackSpec(0.36f, 0.14f, 0.32f, 0f, 0f, 0f, 0f, 0.12f, 0.10f, 0.50f, 0.80f, false)
+        private val SPEC_BOSS_BRUTE_SLAM = ZombieAttackSpec(0.65f, 0.14f, 0.62f, 1.48f, 1.66f, 0.35f, 22f, 0.14f, 0.35f, 0.45f, 0.48f, true)
         private val SPEC_BOSS_JAW = ZombieAttackSpec(0.44f, 0.13f, 0.56f, 1.42f, 1.58f, 0.42f, 24f, 0.22f, 0.40f, 0.55f, 0.55f, true)
         private val SPEC_BOSS_RAM = ZombieAttackSpec(0.46f, 0.14f, 0.60f, 1.38f, 1.55f, 0.42f, 28f, 0.20f, 0.55f, 0.50f, 0.55f, true, alternatesSide = true)
         private val SPEC_BOSS_CLEAVE = ZombieAttackSpec(0.38f, 0.12f, 0.50f, 1.58f, 1.78f, 0.26f, 22f, 0.25f, 0.50f, 0.60f, 0.55f, true, alternatesSide = true)
@@ -78,12 +163,20 @@ class ZombieShooterEngine(
             ZombieAttackKind.STALKER_POUNCE -> SPEC_STALKER_POUNCE
             ZombieAttackKind.NECRO_SWIPE -> SPEC_NECRO_SWIPE
             ZombieAttackKind.NECRO_CAST -> SPEC_NECRO_CAST
+            ZombieAttackKind.BOSS_BRUTE_SLAM -> SPEC_BOSS_BRUTE_SLAM
             ZombieAttackKind.BOSS_JAW_BITE -> SPEC_BOSS_JAW
             ZombieAttackKind.BOSS_SHOULDER_RAM -> SPEC_BOSS_RAM
             ZombieAttackKind.BOSS_REAPER_CLEAVE -> SPEC_BOSS_CLEAVE
         }
 
+        internal fun bossBarFractionFor(z: ZombieEntity): Float {
+            val maxVal = z.maxHp.roundToInt().coerceAtLeast(1)
+            val curVal = z.hp.roundToInt().coerceIn(if (z.hp > 0f) 1 else 0, maxVal)
+            return (curVal.toFloat() / maxVal).coerceIn(0f, 1f)
+        }
+
         internal fun meleeKindFor(z: ZombieEntity): ZombieAttackKind = when (z.bossType) {
+            ZombieBossType.SCAVENGER_BRUTE -> ZombieAttackKind.BOSS_BRUTE_SLAM
             ZombieBossType.REGURGITATOR -> ZombieAttackKind.BOSS_JAW_BITE
             ZombieBossType.DEVASTATOR -> ZombieAttackKind.BOSS_SHOULDER_RAM
             ZombieBossType.WICKER_APEX -> ZombieAttackKind.BOSS_REAPER_CLEAVE
@@ -156,6 +249,7 @@ class ZombieShooterEngine(
 
         var invulnTimer: Float = 0f
         var muzzleFlashTimer: Float = 0f
+        internal val gait = WalkingPose()
         var walkPhase: Float = 0f
         var hurtFlash: Float = 0f
 
@@ -175,6 +269,10 @@ class ZombieShooterEngine(
         var skillQCooldown: Float = 0f
         var skillQActiveTimer: Float = 0f
         var skillECooldown: Float = 0f
+        var apAmmoTimer: Float = 0f
+        var punchTimer: Float = 0f
+        var punchSide: Int = 1
+        var acidDamageTickTimer: Float = 0f
         var stimShotCooldown: Float = 0f
 
         var killingSpreeStacks: Int = 0
@@ -207,31 +305,40 @@ class ZombieShooterEngine(
         var creditsEarned: Int = 0
         var xpEarned: Int = 0
 
-        val currentWeapon: ZombieWeaponDef
-            get() = loadout.equippedWeapons.getOrElse(currentSlot) { ZombieWeaponDef.HVM_001_PISTOL }
+        val currentWeapon: ZombieWeaponDef?
+            get() = weaponAt(currentSlot)
 
-        fun weaponAt(slot: Int): ZombieWeaponDef =
-            loadout.equippedWeapons.getOrElse(slot) { ZombieWeaponDef.HVM_001_PISTOL }
+        fun weaponAt(slot: Int): ZombieWeaponDef? =
+            loadout.equippedWeapons.getOrNull(slot)?.takeIf { it.isCompatibleWith(loadout.selectedClass) }
+
+        fun hasAnyEquippedWeapon(): Boolean = (0..2).any { weaponAt(it) != null }
+
+        fun hasAnyFireableAmmo(): Boolean = (0..2).any { s ->
+            weaponAt(s) != null && (magAmmo[s] > 0 || reserveAmmo[s] != 0)
+        }
 
         fun currentMag(): Int = magAmmo.getOrElse(currentSlot) { 0 }
-        fun currentReserve(): Int = reserveAmmo.getOrElse(currentSlot) { -1 }
-        fun canReload(): Boolean = alive && !downed && reloadTimer <= 0f &&
-            currentReserve() != 0 && currentMag() < maxMagFor(currentSlot)
+        fun currentReserve(): Int = reserveAmmo.getOrElse(currentSlot) { 0 }
+        fun canReload(): Boolean {
+            if (!alive || downed || reloadTimer > 0f) return false
+            if (currentWeapon == null) return false
+            return currentReserve() != 0 && currentMag() < maxMagFor(currentSlot)
+        }
         fun maxMagFor(slot: Int): Int {
-            val w = weaponAt(slot)
+            val w = weaponAt(slot) ?: return 0
             return w.effectiveMagSize(loadout.tierOf(w), loadout.weaponLevelOf(w))
         }
 
-        fun armorPiece(slot: ZombieArmorSlot): ZombieArmorDef =
-            loadout.equippedArmor[slot] ?: ZombieArmorDef.starterFor(slot)
+        fun armorPiece(slot: ZombieArmorSlot): ZombieArmorDef? =
+            loadout.equippedArmor[slot]?.takeIf { it.slot == slot }
 
         fun armorLevel(slot: ZombieArmorSlot): Int =
-            loadout.armorLevelOf(armorPiece(slot))
+            armorPiece(slot)?.let { loadout.armorLevelOf(it) } ?: 1
 
         fun computeMaxHp(): Int {
             val cls = loadout.selectedClass
             val vest = armorPiece(ZombieArmorSlot.VEST)
-            val vestHp = vest.effectiveHpBonus(armorLevel(ZombieArmorSlot.VEST))
+            val vestHp = vest?.effectiveHpBonus(armorLevel(ZombieArmorSlot.VEST)) ?: 0
             val toughBodyHp = if (cls == ZombieClass.HEAVY) loadout.skillRank(0) * 10 else 0
             val vitalityHp = loadout.skillRank(2) * 8
             return (cls.maxHp + vestHp + toughBodyHp + vitalityHp).coerceAtLeast(60)
@@ -240,7 +347,7 @@ class ZombieShooterEngine(
         fun computeArmorResist(medicAuraBonus: Float): Float {
             val cls = loadout.selectedClass
             val vest = armorPiece(ZombieArmorSlot.VEST)
-            val vestArmor = vest.effectiveArmor(armorLevel(ZombieArmorSlot.VEST))
+            val vestArmor = vest?.effectiveArmor(armorLevel(ZombieArmorSlot.VEST)) ?: 0f
             val toughBodyArmor = if (cls == ZombieClass.HEAVY) loadout.skillRank(0) * 0.04f else 0f
             val vitalityArmor = loadout.skillRank(2) * 0.02f
             val fortress = if (cls == ZombieClass.HEAVY && skillQActiveTimer > 0f) 0.35f else 0f
@@ -251,25 +358,26 @@ class ZombieShooterEngine(
         fun computeMoveSpeed(): Float {
             val cls = loadout.selectedClass
             val boots = armorPiece(ZombieArmorSlot.BOOTS)
-            val bootsSpeed = boots.effectiveSpeedBonus(armorLevel(ZombieArmorSlot.BOOTS))
+            val bootsSpeed = boots?.effectiveSpeedBonus(armorLevel(ZombieArmorSlot.BOOTS)) ?: 0f
             val vitalitySpeed = loadout.skillRank(2) * 0.02f
             val adrenaline = if (cls == ZombieClass.ASSAULT && skillQActiveTimer > 0f) 0.35f else 0f
             val slowMul = if (acidSlowTimer > 0f) 0.72f else 1.0f
             val downedMul = if (downed) 0.35f else 1.0f
-            return cls.baseSpeed * currentWeapon.moveSpeedMul *
+            val weaponMoveMul = currentWeapon?.moveSpeedMul ?: 1.06f
+            return cls.baseSpeed * weaponMoveMul *
                 (1f + bootsSpeed + vitalitySpeed + adrenaline) * slowMul * downedMul
         }
 
         fun computeDashCooldown(): Float {
             val boots = armorPiece(ZombieArmorSlot.BOOTS)
-            val red = boots.effectiveDashReduction(armorLevel(ZombieArmorSlot.BOOTS))
+            val red = boots?.effectiveDashReduction(armorLevel(ZombieArmorSlot.BOOTS)) ?: 0f
             return (BASE_DASH_COOLDOWN_SEC * (1f - red)).coerceAtLeast(0.85f)
         }
 
         fun computeReloadMul(): Float {
             val cls = loadout.selectedClass
             val gloves = armorPiece(ZombieArmorSlot.GLOVES)
-            val glovesRel = gloves.effectiveReloadBonus(armorLevel(ZombieArmorSlot.GLOVES))
+            val glovesRel = gloves?.effectiveReloadBonus(armorLevel(ZombieArmorSlot.GLOVES)) ?: 0f
             val masteryRel = loadout.skillRank(3) * 0.04f
             val adrenalineRel = if (cls == ZombieClass.ASSAULT && skillQActiveTimer > 0f) 0.50f else 0f
             return cls.reloadSpeedMul * (1f + glovesRel + masteryRel + adrenalineRel)
@@ -278,26 +386,27 @@ class ZombieShooterEngine(
         fun computeFireRateMul(): Float {
             val cls = loadout.selectedClass
             val gloves = armorPiece(ZombieArmorSlot.GLOVES)
-            val glovesRpm = gloves.effectiveFireRateBonus(armorLevel(ZombieArmorSlot.GLOVES))
+            val glovesRpm = gloves?.effectiveFireRateBonus(armorLevel(ZombieArmorSlot.GLOVES)) ?: 0f
             val adrenalineRpm = if (cls == ZombieClass.ASSAULT && skillQActiveTimer > 0f) 0.45f else 0f
             val overdriveRpm = if (overdriveTimer > 0f) 0.25f else 0f
             return 1f + glovesRpm + adrenalineRpm + overdriveRpm
         }
 
-        fun computeDamageMul(weapon: ZombieWeaponDef): Float {
+        fun computeDamageMul(weapon: ZombieWeaponDef?): Float {
             val cls = loadout.selectedClass
             val assaultSpree = if (cls == ZombieClass.ASSAULT) loadout.skillRank(0) * 0.03f else 0f
-            val heavyFortress = if (cls == ZombieClass.HEAVY && skillQActiveTimer > 0f && weapon.isHeavyOrExplosive) 0.25f else 0f
+            val heavyFortress = if (cls == ZombieClass.HEAVY && skillQActiveTimer > 0f && (weapon?.isHeavyOrExplosive == true)) 0.25f else 0f
             val overdriveMul = if (overdriveTimer > 0f) 2.0f else 1.0f
             return cls.damageMul * (1f + assaultSpree + heavyFortress) * overdriveMul
         }
 
-        fun computeCritChance(weapon: ZombieWeaponDef): Float {
+        fun computeCritChance(weapon: ZombieWeaponDef?): Float {
             val helmet = armorPiece(ZombieArmorSlot.HELMET)
-            val helmCrit = helmet.effectiveCrit(armorLevel(ZombieArmorSlot.HELMET))
+            val helmCrit = helmet?.effectiveCrit(armorLevel(ZombieArmorSlot.HELMET)) ?: 0f
             val masteryCrit = loadout.skillRank(3) * 0.03f
             val spreeBurst = if (loadout.selectedClass == ZombieClass.ASSAULT && killingSpreeStacks >= 5) 0.25f else 0f
-            return (weapon.critChance + helmCrit + masteryCrit + spreeBurst).coerceIn(0f, 0.85f)
+            val baseCrit = weapon?.critChance ?: 0.10f
+            return (baseCrit + helmCrit + masteryCrit + spreeBurst).coerceIn(0f, 0.85f)
         }
 
         fun computeSkillCdMul(): Float =
@@ -307,6 +416,7 @@ class ZombieShooterEngine(
             loadout.selectedClass == ZombieClass.HEAVY && skillQActiveTimer > 0f
 
         fun resetForMatch(spawnX: Float, spawnY: Float, isSolo: Boolean) {
+            loadout = loadout.normalizedForClass()
             x = spawnX
             y = spawnY
             angle = -PI.toFloat() * 0.5f
@@ -333,6 +443,10 @@ class ZombieShooterEngine(
             skillQCooldown = 0f
             skillQActiveTimer = 0f
             skillECooldown = 0f
+            apAmmoTimer = 0f
+            punchTimer = 0f
+            punchSide = 1
+            acidDamageTickTimer = 0f
             stimShotCooldown = 0f
             killingSpreeStacks = 0
             killingSpreeTimer = 0f
@@ -355,25 +469,31 @@ class ZombieShooterEngine(
         }
 
         fun initAmmo() {
-            val slot1Weapon = weaponAt(1)
+            val seen = HashSet<ZombieWeaponDef>(3)
             for (slot in 0..2) {
                 val rawWeapon = weaponAt(slot)
-                // Защита от двойного резерва при дубликате оружия в слотах 2 и 3
-                val w = if (slot == 2 && rawWeapon != ZombieWeaponDef.HVM_001_PISTOL && rawWeapon == slot1Weapon) {
-                    ZombieWeaponDef.HVM_001_PISTOL
+                // Защита от двойного резерва при дубликате оружия
+                val w = if (rawWeapon != null && seen.add(rawWeapon)) rawWeapon else null
+                if (w == null) {
+                    magAmmo[slot] = 0
+                    reserveAmmo[slot] = 0
                 } else {
-                    rawWeapon
+                    val tier = loadout.tierOf(w)
+                    val lvl = loadout.weaponLevelOf(w)
+                    val mag = w.effectiveMagSize(tier, lvl)
+                    magAmmo[slot] = mag
+                    reserveAmmo[slot] = if (w.reserveMax < 0) -1 else w.reserveMax
                 }
-                val tier = loadout.tierOf(w)
-                val lvl = loadout.weaponLevelOf(w)
-                val mag = w.effectiveMagSize(tier, lvl)
-                magAmmo[slot] = mag
-                reserveAmmo[slot] = if (w.reserveMax < 0) -1 else w.reserveMax
             }
-            if (loadout.equippedWeapons.getOrNull(1) != null && loadout.equippedWeapons[1] != ZombieWeaponDef.HVM_001_PISTOL) {
-                currentSlot = 1
-            } else {
-                currentSlot = 0
+            val w0 = weaponAt(0)
+            val w1 = weaponAt(1)
+            val w2 = weaponAt(2)
+            currentSlot = when {
+                w0 == ZombieWeaponDef.HVM_001_PISTOL && w1 != null && w1 != ZombieWeaponDef.HVM_001_PISTOL -> 1
+                w0 != null -> 0
+                w1 != null -> 1
+                w2 != null -> 2
+                else -> 0
             }
         }
     }
@@ -389,7 +509,7 @@ class ZombieShooterEngine(
         val bossType: ZombieBossType? = null,
         val eliteMod: ZombieEliteMod = ZombieEliteMod.NONE,
         var hp: Float,
-        val maxHp: Float,
+        var maxHp: Float,
         val baseSpeed: Float,
         val radius: Float,
         var hitFlash: Float = 0f,
@@ -427,10 +547,16 @@ class ZombieShooterEngine(
         var attackCycleId: Int = 0,
         var attackHitDealt: Boolean = false,
         var meleeCooldown: Float = 0f,
-        var attackPendingAction: Int = 0
+        var attackPendingAction: Int = 0,
+        var limbFlags: Int = 0
     ) {
+        internal val gait = WalkingPose()
         val isBoss: Boolean get() = bossType != null
         val isElite: Boolean get() = eliteMod != ZombieEliteMod.NONE && !isBoss
+        val hasLeftArm: Boolean get() = (limbFlags and LIMB_LEFT_ARM_LOST) == 0
+        val hasRightArm: Boolean get() = (limbFlags and LIMB_RIGHT_ARM_LOST) == 0
+        val lostArmCount: Int get() = (if (!hasLeftArm) 1 else 0) + (if (!hasRightArm) 1 else 0)
+        val damageRatio: Float get() = (1f - (hp / maxHp.coerceAtLeast(1f))).coerceIn(0f, 1f)
         val attackProgress: Float
             get() = if (attackPhaseDuration > 1e-4f) (attackTimer / attackPhaseDuration).coerceIn(0f, 1f) else 0f
     }
@@ -454,7 +580,8 @@ class ZombieShooterEngine(
         val color: Color,
         var life: Float = 1.25f,
         val hitIds: HashSet<Int> = HashSet(),
-        var remainingPierces: Int = pierceLeft
+        var remainingPierces: Int = pierceLeft,
+        val isArmorPiercing: Boolean = false
     )
 
     data class EnemyProjectileEntity(
@@ -533,7 +660,19 @@ class ZombieShooterEngine(
         val radius: Float,
         var life: Float,
         val maxLife: Float,
-        val dps: Float
+        val dps: Float,
+        val seed: Int = deterministicPoolSeed(x, y, radius)
+    )
+
+    data class BossCaseDropEntity(
+        val id: String,
+        val x: Float,
+        val y: Float,
+        val tier: ZombieCaseTier,
+        val bossType: ZombieBossType?,
+        val wave: Int,
+        var age: Float = 0f,
+        var pickupAge: Float = -1f
     )
 
     data class ParticleEntity(
@@ -562,7 +701,43 @@ class ZombieShooterEngine(
         val radius: Float,
         var life: Float,
         val maxLife: Float,
-        val color: Color
+        val color: Color,
+        val isCrater: Boolean = false,
+        val dirAngle: Float = Float.NaN
+    )
+
+    enum class ZombieGibKind { ARM, HEAD, CHUNK, SHIELD_SHARD }
+
+    data class SeveredGibEntity(
+        var x: Float,
+        var y: Float,
+        var vx: Float,
+        var vy: Float,
+        var height: Float,
+        var vz: Float,
+        var angle: Float,
+        var angularVel: Float,
+        val kind: ZombieGibKind,
+        val radius: Float,
+        val skinColor: Color,
+        val sleeveColor: Color,
+        val bloodColor: Color,
+        val accentColor: Color,
+        var life: Float,
+        val maxLife: Float,
+        var settled: Boolean = false
+    )
+
+    data class ExplosionEffectEntity(
+        val x: Float,
+        val y: Float,
+        val maxRadius: Float,
+        var age: Float = 0f,
+        val duration: Float = 0.68f,
+        val isHeavyGrenade: Boolean = true,
+        val coreColor: Color = Color(0xFFFFF7D6),
+        val fireColor: Color = Color(0xFFFF6A1A),
+        val seed: Int = 0
     )
 
     data class DashGhost(
@@ -621,6 +796,11 @@ class ZombieShooterEngine(
         private set
     var hurtFlash: Float = 0f
         private set
+    var blastFlash: Float = 0f
+        private set
+    var hitStopTimer: Float = 0f
+        private set
+    var reducedEffects: Boolean = false
     var waveBannerText: String? = null
         private set
     var waveBannerTimer: Float = 0f
@@ -630,8 +810,67 @@ class ZombieShooterEngine(
     var waveBreakTimer: Float = 0f
         private set
 
+    // Предпросмотр прицельного броска гранаты / крио-бомбы (только локальный визуал, 0 аллокаций)
+    var throwPreviewActive: Boolean = false
+        private set
+    var throwPreviewTargetX: Float = 0f
+        private set
+    var throwPreviewTargetY: Float = 0f
+        private set
+
+    fun setThrowPreview(active: Boolean, targetX: Float = 0f, targetY: Float = 0f) {
+        if (!active) {
+            throwPreviewActive = false
+            return
+        }
+        val p = localPlayer
+        val dx = targetX - p.x
+        val dy = targetY - p.y
+        val dist = hypot(dx, dy).coerceAtMost(280f)
+        val ang = if (dist > 0.001f) atan2(dy, dx) else p.angle
+        throwPreviewTargetX = (p.x + cos(ang) * dist).coerceIn(24f, WORLD_W - 24f)
+        throwPreviewTargetY = (p.y + sin(ang) * dist).coerceIn(24f, WORLD_H - 24f)
+        throwPreviewActive = true
+    }
+
+    /**
+     * Точка фактического приземления гранаты с учётом отскоков от твёрдых препятствий
+     * по той же физике, что и stepGrenades, чтобы предпросмотр на арене совпадал с броском.
+     */
+    fun simulateGrenadeLanding(fromX: Float, fromY: Float, aimX: Float, aimY: Float): Pair<Float, Float> {
+        val dx = aimX - fromX
+        val dy = aimY - fromY
+        val dist = hypot(dx, dy).coerceAtMost(280f)
+        val ang = if (dist > 0.001f) atan2(dy, dx) else localPlayer.angle
+        val clampedX = (fromX + cos(ang) * dist).coerceIn(24f, WORLD_W - 24f)
+        val clampedY = (fromY + sin(ang) * dist).coerceIn(24f, WORLD_H - 24f)
+        val travel = FragGrenade.travelTime(FragGrenade.FUSE)
+        var gx = fromX
+        var gy = fromY
+        var vx = (clampedX - fromX) / travel
+        var vy = (clampedY - fromY) / travel
+        val steps = 34
+        val dt = FragGrenade.FUSE / steps
+        val probe = FragGrenade(fromX, fromY, vx, vy, 0f, localPlayerIndex, 0f)
+        for (i in 0 until steps) {
+            val prevTravel = FragGrenade.travelTime(probe.age)
+            probe.age += dt
+            val stepTravel = FragGrenade.travelTime(probe.age) - prevTravel
+            val nx = probe.x + probe.vx * stepTravel
+            val ny = probe.y + probe.vy * stepTravel
+            val h = probe.height
+            if (grenadeBlocked(nx, probe.y, h)) probe.vx *= -0.52f else probe.x = nx
+            if (grenadeBlocked(probe.x, ny, h)) probe.vy *= -0.52f else probe.y = ny
+        }
+        return probe.x to probe.y
+    }
+
     var cameraRect: CameraRect = CameraRect(160f, 110f, 960f, 640f)
         private set
+    var cameraZoom: Float = ZOMBIE_CAMERA_ZOOM_DEFAULT
+        private set
+    private var lastViewportWidthPx = 960f
+    private var lastViewportHeightPx = 640f
     private var viewportW = 960f
     private var viewportH = 640f
     private var viewportCompact = false
@@ -657,13 +896,15 @@ class ZombieShooterEngine(
     val playerHp: Int get() = localPlayer.hp
     val playerMaxHp: Int get() = localPlayer.maxHp
     val playerShield: Int get() = localPlayer.shield
-    val currentWeapon: ZombieWeaponDef get() = localPlayer.currentWeapon
+    val currentWeapon: ZombieWeaponDef? get() = localPlayer.currentWeapon
+    val isUnarmed: Boolean get() = localPlayer.currentWeapon == null
     val currentSlot: Int get() = localPlayer.currentSlot
     val dashTimer: Float get() = localPlayer.dashTimer
     val dashCooldownTimer: Float get() = localPlayer.dashCooldownTimer
     val skillQCooldown: Float get() = localPlayer.skillQCooldown
     val skillQActiveTimer: Float get() = localPlayer.skillQActiveTimer
     val skillECooldown: Float get() = localPlayer.skillECooldown
+    val apAmmoTimer: Float get() = localPlayer.apAmmoTimer
     val reloadTimer: Float get() = localPlayer.reloadTimer
     val reloadProgress: Float
         get() = if (localPlayer.reloadTimer > 0f && localPlayer.reloadTotalSec > 0f) {
@@ -733,9 +974,13 @@ class ZombieShooterEngine(
     val hazardPools = ArrayList<HazardPoolEntity>(16)
     val particles = ArrayList<ParticleEntity>(220)
     val shockwaves = ArrayList<ShockwaveEntity>(24)
-    val decals = ArrayList<GroundDecal>(64)
+    val decals = ArrayList<GroundDecal>(72)
+    val gibs = ArrayList<SeveredGibEntity>(MAX_GIBS)
+    val explosions = ArrayList<ExplosionEffectEntity>(MAX_EXPLOSIONS)
     val dashGhosts = ArrayList<DashGhost>(16)
     val popups = ArrayList<FloatingPopup>(24)
+    val bossCaseDrops = ArrayList<BossCaseDropEntity>(8)
+    val earnedRunCases = ArrayList<ZombieLootCase>(8)
     val pendingNetEvents = ArrayList<DiscreteNetEvent>(16)
 
     // Переиспользуемые буферы шага симуляции (0 аллокаций на кадр, безопасны при спавне/смерти внутри цикла)
@@ -748,15 +993,72 @@ class ZombieShooterEngine(
     private var zombiesLeftToSpawn = 0
     private var spawnCooldown = 0f
     private var bossSpawnedThisWave = false
+    private var starterCasePending = false
 
     var currentRunId: Long = 0L
+        private set
+    var runGrantSeed: Long = 0L
         private set
     private var lastFallenPlayerIndex: Int = -1
     var lastDeathFinaleSnapshot: ZombieDeathFinaleSnapshot? = null
         private set
 
     val activeBoss: ZombieEntity?
-        get() = zombies.firstOrNull { it.isBoss && it.hp > 0f }
+        get() = zombies.firstOrNull { it.isBoss && !it.dead && it.hp > 0f }
+
+    val playerMaxShield: Int
+        get() = localPlayer.maxShield.coerceAtLeast(1)
+
+    /** Единая актуальная пара HP/maxHP по ID для верхней полосы босса во всех фазах. */
+    fun activeBossHudSnapshot(): ZombieBossHudSnapshot? {
+        val b = activeBoss ?: return null
+        val type = b.bossType ?: return null
+        val maxVal = b.maxHp.roundToInt().coerceAtLeast(1)
+        val curVal = b.hp.roundToInt().coerceIn(if (b.hp > 0f) 1 else 0, maxVal)
+        val frac = bossBarFractionFor(b)
+        return ZombieBossHudSnapshot(
+            id = b.id,
+            bossType = type,
+            hp = curVal,
+            maxHp = maxVal,
+            hpFraction = frac,
+            phase2 = b.bossPhase2 || frac <= type.phase2Threshold
+        )
+    }
+
+    /** Неизменяемый список только напарников (локальный игрок полностью исключён по стабильному peerId). */
+    fun coopTeammatesHudSnapshot(localPeerIdHint: String = ""): List<ZombieSquadMateHudState> {
+        if (players.size <= 1) return emptyList()
+        val myPeerId = localPeerIdHint.ifBlank { localPlayer.peerId }
+        val result = ArrayList<ZombieSquadMateHudState>((players.size - 1).coerceAtLeast(1))
+        for (i in players.indices) {
+            val p = players[i]
+            val isSelf = if (myPeerId.isNotBlank()) p.peerId == myPeerId else p.index == localPlayerIndex
+            if (isSelf) continue
+            val mHp = p.maxHp.coerceAtLeast(1)
+            val cHp = p.hp.coerceIn(0, mHp)
+            val mShield = max(p.maxShield.coerceAtLeast(1), p.shield)
+            val cShield = p.shield.coerceIn(0, mShield)
+            val qRevive = ((p.reviveProgress.coerceIn(0f, 1f) * 50f).roundToInt() / 50f)
+            result.add(
+                ZombieSquadMateHudState(
+                    peerId = p.peerId.ifBlank { "p$i" },
+                    slotNumber = i + 1,
+                    name = p.name.ifBlank { "Боец ${i + 1}" },
+                    playerClass = p.loadout.selectedClass,
+                    hp = cHp,
+                    maxHp = mHp,
+                    shield = cShield,
+                    maxShield = mShield,
+                    alive = p.alive,
+                    downed = p.downed,
+                    bleedoutSec = ceil(p.bleedoutTimer).toInt().coerceAtLeast(0),
+                    reviveProgress = qRevive
+                )
+            )
+        }
+        return result
+    }
 
     init {
         initSoloPlayer(ZombieLoadout(), "Боец")
@@ -782,6 +1084,7 @@ class ZombieShooterEngine(
         bestWave = profile.bestWave.coerceAtLeast(1)
         totalKillsAllTime = profile.totalKills.coerceAtLeast(0)
         autoAimEnabled = profile.autoAimEnabled
+        setCameraZoom(profile.cameraZoom)
     }
 
     fun startNewRun(
@@ -824,6 +1127,7 @@ class ZombieShooterEngine(
 
         status = ZombieGameStatus.RUNNING
         currentRunId++
+        runGrantSeed = seed ?: (System.currentTimeMillis() xor (currentRunId shl 16))
         lastFallenPlayerIndex = -1
         lastDeathFinaleSnapshot = null
         score = 0
@@ -833,18 +1137,21 @@ class ZombieShooterEngine(
         elapsedSec = 0f
         screenShake = 0f
         hurtFlash = 0f
+        blastFlash = 0f
+        hitStopTimer = 0f
         waveBreakTimer = 0f
         nextZombieId = 1
         nextPickupId = 1
 
         val spawns = mapLayout.playerSpawns
         players.clear()
-        val allInits = listOf(RemotePlayerInit(localPeerId, localName, localLoadout)) + remotePlayers
+        val allInits = listOf(RemotePlayerInit(localPeerId, localName, localLoadout.normalizedForClass())) +
+            remotePlayers.map { it.copy(loadout = it.loadout.normalizedForClass()) }
         val solo = allInits.size == 1 && !isCoop
         allInits.take(4).forEachIndexed { idx, init ->
             val (sx, sy) = spawns[idx % spawns.size]
             val actor = PlayerActor(idx, init.peerId, init.name, init.loadout, sx, sy).apply {
-                resetForMatch(sx, sy, isSolo = solo)
+                resetForMatch(sx, sy, isSolo = solo && difficulty == ZombieDifficulty.NORMAL)
                 autoAimEnabled = localPlayerAutoAimOrDefault()
             }
             players.add(actor)
@@ -862,13 +1169,19 @@ class ZombieShooterEngine(
         particles.clear()
         shockwaves.clear()
         decals.clear()
+        gibs.clear()
+        explosions.clear()
         dashGhosts.clear()
         popups.clear()
+        bossCaseDrops.clear()
+        earnedRunCases.clear()
         pendingNetEvents.clear()
 
         resetMapObjects()
         wallHitCount = 0
+        recomputeViewport()
         snapCameraToLocalPlayer()
+        starterCasePending = localLoadout.needsStarter
         setupWave(1)
     }
 
@@ -890,13 +1203,50 @@ class ZombieShooterEngine(
         }
     }
 
+    fun setCameraZoom(zoom: Float) {
+        val clamped = zoom.takeIf { it.isFinite() }
+            ?.coerceIn(ZOMBIE_CAMERA_ZOOM_MIN, ZOMBIE_CAMERA_ZOOM_MAX)
+            ?: ZOMBIE_CAMERA_ZOOM_DEFAULT
+        if (abs(cameraZoom - clamped) < 0.0005f) return
+        cameraZoom = clamped
+        recomputeViewport()
+    }
+
+    fun resetCameraZoomToBase() {
+        setCameraZoom(ZOMBIE_CAMERA_ZOOM_BASE)
+    }
+
     fun setViewportSize(widthPx: Float, heightPx: Float, compactPhone: Boolean = false) {
         if (widthPx <= 1f || heightPx <= 1f) return
-        val aspect = (widthPx / heightPx).coerceIn(0.65f, 2.1f)
+        lastViewportWidthPx = widthPx
+        lastViewportHeightPx = heightPx
         viewportCompact = compactPhone
-        val baseH = if (compactPhone) 540f else 640f
-        viewportH = baseH.coerceAtMost(WORLD_H)
-        viewportW = (viewportH * aspect).coerceIn(480f, WORLD_W)
+        recomputeViewport()
+    }
+
+    private fun recomputeViewport() {
+        val wPx = lastViewportWidthPx
+        val hPx = lastViewportHeightPx
+        if (wPx <= 1f || hPx <= 1f) return
+        val rawAspect = (wPx / hPx).coerceIn(0.45f, 3.6f)
+        val zoom = cameraZoom.coerceIn(ZOMBIE_CAMERA_ZOOM_MIN, ZOMBIE_CAMERA_ZOOM_MAX)
+        val baseH = if (viewportCompact) 540f else 640f
+        // При 100% масштаб не превышает ширину мира, поэтому регулировка 100%..135% плавно работает и на 21:9
+        val baseVhAt100 = min(baseH, WORLD_W / rawAspect).coerceAtMost(WORLD_H)
+        var vh = (baseVhAt100 / zoom).coerceAtMost(WORLD_H)
+        var vw = vh * rawAspect
+        // Сохраняем строгое соотношение сторон без растяжения (sx == sy) для 16:9, 16:10, 21:9 и любого окна
+        if (vw > WORLD_W) {
+            vw = WORLD_W
+            vh = (vw / rawAspect).coerceAtMost(WORLD_H)
+        }
+        val minVw = if (viewportCompact) 320f else 420f
+        if (vw < minVw) {
+            vw = minVw.coerceAtMost(WORLD_W)
+            vh = (vw / rawAspect).coerceAtMost(WORLD_H)
+        }
+        viewportW = vw
+        viewportH = vh
         updateCamera(1f)
     }
 
@@ -942,8 +1292,14 @@ class ZombieShooterEngine(
         p.aimInputY = 0f
     }
 
-    private fun snapCameraToLocalPlayer() {
+    internal fun snapCameraToLocalPlayer() {
         updateCamera(1f)
+    }
+
+    internal fun updateCameraForDt(dt: Float) {
+        if (dt <= 0f) return
+        val alpha = (1f - exp(-dt * CAMERA_FOLLOW_RATE)).coerceIn(0f, 1f)
+        updateCamera(alpha)
     }
 
     private fun updateCamera(lerpAlpha: Float) {
@@ -991,14 +1347,15 @@ class ZombieShooterEngine(
         p.manualFiring = false
         p.pointerAiming = false
         p.hasAimTarget = false
+        if (playerIndex == localPlayerIndex) throwPreviewActive = false
     }
 
     fun selectSlot(slot: Int, playerIndex: Int = localPlayerIndex): Boolean {
         val p = players.getOrNull(playerIndex) ?: return false
         if (slot !in 0..2) return false
-        val weapon = p.weaponAt(slot)
-        if (slot != 0 && weapon == ZombieWeaponDef.HVM_001_PISTOL) return false
-        if (slot != 0 && p.magAmmo[slot] <= 0 && p.reserveAmmo[slot] == 0) return false
+        val weapon = p.weaponAt(slot) ?: return false
+        if (!weapon.isCompatibleWith(p.loadout.selectedClass)) return false
+        if (p.magAmmo[slot] <= 0 && p.reserveAmmo[slot] == 0) return false
         if (p.currentSlot == slot) return true
         p.currentSlot = slot
         p.reloadTimer = 0f
@@ -1055,12 +1412,16 @@ class ZombieShooterEngine(
         return if (participated) p.xpEarned + wave * 20 else 0
     }
 
+    fun earnedRunCredits(coop: Boolean = isCoopMatch): Int {
+        return if (earnedRunXp(coop) > 0) localPlayer.creditsEarned + wave * 12 else 0
+    }
+
     fun triggerReload(playerIndex: Int = localPlayerIndex): Boolean {
         if (status != ZombieGameStatus.RUNNING) return false
         val p = players.getOrNull(playerIndex) ?: return false
         if (!p.canReload()) return false
         val slot = p.currentSlot
-        val w = p.weaponAt(slot)
+        val w = p.weaponAt(slot) ?: return false
         val reloadDuration = (w.effectiveReloadSec(p.loadout.tierOf(w), p.loadout.weaponLevelOf(w)) / p.computeReloadMul())
             .coerceAtLeast(0.30f)
         p.reloadTimer = reloadDuration
@@ -1134,13 +1495,7 @@ class ZombieShooterEngine(
     }
 
     fun triggerSkillE(playerIndex: Int = localPlayerIndex): Boolean {
-        if (status != ZombieGameStatus.RUNNING) return false
         val p = players.getOrNull(playerIndex) ?: return false
-        if (!p.alive || p.downed || p.skillECooldown > 0f) return false
-
-        val cls = p.loadout.selectedClass
-        p.skillECooldown = cls.tacticalSkillCd * p.computeSkillCdMul()
-
         val targetX: Float
         val targetY: Float
         if (p.hasAimTarget) {
@@ -1155,13 +1510,33 @@ class ZombieShooterEngine(
             targetX = (p.x + cos(ang) * 185f).coerceIn(24f, WORLD_W - 24f)
             targetY = (p.y + sin(ang) * 185f).coerceIn(24f, WORLD_H - 24f)
         }
+        return triggerSkillEAt(targetX, targetY, playerIndex)
+    }
+
+    /** Прицельный бросок/применение тактического навыка E в мировую точку без сбития правого стика. */
+    fun triggerSkillEAt(worldTargetX: Float, worldTargetY: Float, playerIndex: Int = localPlayerIndex): Boolean {
+        if (status != ZombieGameStatus.RUNNING) return false
+        val p = players.getOrNull(playerIndex) ?: return false
+        if (!p.alive || p.downed || p.skillECooldown > 0f) return false
+
+        val cls = p.loadout.selectedClass
+        p.skillECooldown = cls.tacticalSkillCd * p.computeSkillCdMul()
+        if (playerIndex == localPlayerIndex) throwPreviewActive = false
+
+        val dx = worldTargetX - p.x
+        val dy = worldTargetY - p.y
+        val dist = hypot(dx, dy).coerceAtMost(280f)
+        val ang = if (dist > 0.001f) atan2(dy, dx) else p.angle
+        val targetX = (p.x + cos(ang) * dist).coerceIn(24f, WORLD_W - 24f)
+        val targetY = (p.y + sin(ang) * dist).coerceIn(24f, WORLD_H - 24f)
 
         when (cls) {
             ZombieClass.ASSAULT -> {
-                val dmg = 145f + p.loadout.skillRank(1) * 28f
-                val travel = FragGrenade.travelTime(FragGrenade.FUSE)
-                grenades.add(FragGrenade(p.x, p.y, (targetX - p.x) / travel,
-                    (targetY - p.y) / travel, 0f, p.index, dmg))
+                // Только штурмовик: бронебойные сквозные пули ровно на 5.0 с (определяется хостом по моменту выстрела)
+                p.apAmmoTimer = ZombieClass.ASSAULT.tacticalSkillDuration
+                spawnShockwave(p.x, p.y, 92f, AP_TRACER_COLOR)
+                spawnParticles(p.x, p.y, 14, AP_TRACER_COLOR, 70f..210f)
+                addPopup(p.x, p.y - 28f, "БРОНЕБОЙНЫЕ 5с!", AP_TRACER_COLOR)
             }
             ZombieClass.MEDIC -> {
                 val radius = 140f
@@ -1229,9 +1604,9 @@ class ZombieShooterEngine(
 
     fun isLowOrEmptyReserve(playerIndex: Int = localPlayerIndex): Boolean {
         val p = players.getOrNull(playerIndex) ?: return false
-        for (slot in 1..2) {
-            val w = p.weaponAt(slot)
-            if (w == ZombieWeaponDef.HVM_001_PISTOL || w.reserveMax < 0) continue
+        for (slot in 0..2) {
+            val w = p.weaponAt(slot) ?: continue
+            if (w.reserveMax < 0) continue
             val reserve = p.reserveAmmo[slot]
             val maxMag = p.maxMagFor(slot)
             if (reserve == 0 || (slot == p.currentSlot && reserve <= maxMag)) return true
@@ -1315,15 +1690,20 @@ class ZombieShooterEngine(
     private fun refillPlayerAmmo(p: PlayerActor) {
         for (slot in 0..2) {
             val w = p.weaponAt(slot)
-            val maxMag = p.maxMagFor(slot)
-            p.magAmmo[slot] = maxMag
-            p.reserveAmmo[slot] = if (w.reserveMax < 0) -1 else w.reserveMax
+            if (w == null) {
+                p.magAmmo[slot] = 0
+                p.reserveAmmo[slot] = 0
+            } else {
+                val maxMag = p.maxMagFor(slot)
+                p.magAmmo[slot] = maxMag
+                p.reserveAmmo[slot] = if (w.reserveMax < 0) -1 else w.reserveMax
+            }
         }
     }
 
     fun removePlayerByPeerId(peerId: String) {
         val idx = players.indexOfFirst { it.peerId == peerId }
-        if (idx <= 0) return // Локального не удаляем
+        if (idx < 0 || idx == localPlayerIndex) return // Локального не удаляем
         players.removeAt(idx)
         players.forEachIndexed { i, p ->
             p.index = i
@@ -1350,8 +1730,12 @@ class ZombieShooterEngine(
         wave = waveNum
         if (wave > bestWave) bestWave = wave
         val pCount = players.count { it.alive || it.downed }.coerceIn(1, 4)
-        val baseCount = 8 + waveNum * 4 + (waveNum / 3) * 2
-        zombiesLeftToSpawn = (baseCount * (1f + 0.55f * (pCount - 1))).roundToInt()
+        zombiesLeftToSpawn = if (waveNum == 1 && players.any { it.loadout.equippedWeapons.all { w -> w == null } }) {
+            (3 + pCount).coerceIn(4, 7)
+        } else {
+            val baseCount = 8 + waveNum * 4 + (waveNum / 3) * 2
+            (baseCount * (1f + 0.55f * (pCount - 1))).roundToInt()
+        }
         spawnCooldown = 0.45f
         bossSpawnedThisWave = false
         val isBossWave = waveNum % 5 == 0
@@ -1374,11 +1758,23 @@ class ZombieShooterEngine(
         val events = ArrayList<ZombieSoundEvent>(6)
         elapsedSec += dt
 
-        screenShake = max(0f, screenShake - dt * 2.8f)
+        screenShake = max(0f, screenShake - dt * 2.5f)
         hurtFlash = max(0f, hurtFlash - dt * 2.6f)
+        blastFlash = max(0f, blastFlash - dt * 6.8f)
         if (waveBannerTimer > 0f) {
             waveBannerTimer = max(0f, waveBannerTimer - dt)
             if (waveBannerTimer == 0f) waveBannerText = null
+        }
+
+        // Короткий 40 мс микро хит-стоп после детонации гранаты/бочки (строго в соло, в коопе симуляция не стопорится)
+        if (hitStopTimer > 0f && status == ZombieGameStatus.RUNNING && !isCoopMatch) {
+            hitStopTimer = max(0f, hitStopTimer - dt)
+            // Вспышка взрыва продолжает мягко развиваться даже во время стоп-кадра
+            for (i in explosions.indices.reversed()) {
+                explosions[i].age += dt * 0.45f
+                if (explosions[i].age >= explosions[i].duration) explosions.removeAt(i)
+            }
+            return events
         }
 
         updateVisualEffects(dt)
@@ -1407,7 +1803,7 @@ class ZombieShooterEngine(
         // 3. Проверка поражения (в кооперативе — только когда нет ни одного боеспособного игрока)
         checkGameOver(events)
         if (status != ZombieGameStatus.RUNNING) {
-            updateCamera(min(1f, dt * 10f))
+            updateCameraForDt(dt)
             return events
         }
 
@@ -1430,7 +1826,7 @@ class ZombieShooterEngine(
         // 9. Повторная проверка поражения после атак зомби, снарядов и взрывов
         checkGameOver(events)
 
-        updateCamera(min(1f, dt * 10f))
+        updateCameraForDt(dt)
         return events
     }
 
@@ -1459,6 +1855,9 @@ class ZombieShooterEngine(
         p.skillQCooldown = max(0f, p.skillQCooldown - dt)
         p.skillQActiveTimer = max(0f, p.skillQActiveTimer - dt)
         p.skillECooldown = max(0f, p.skillECooldown - dt)
+        p.apAmmoTimer = max(0f, p.apAmmoTimer - dt)
+        p.punchTimer = max(0f, p.punchTimer - dt)
+        p.acidDamageTickTimer = max(0f, p.acidDamageTickTimer - dt)
         p.stimShotCooldown = max(0f, p.stimShotCooldown - dt)
         p.overdriveTimer = max(0f, p.overdriveTimer - dt)
         p.acidSlowTimer = max(0f, p.acidSlowTimer - dt)
@@ -1545,15 +1944,16 @@ class ZombieShooterEngine(
             }
         }
 
-        // 2. Прицел и стрельба
+        // 2. Прицел и стрельба / удар кулаками
         val aimMag = hypot(p.aimInputX, p.aimInputY)
         var shouldShoot = false
+        val unarmedNow = p.currentWeapon == null || !p.hasAnyFireableAmmo()
         if (aimMag > 0.18f) {
             p.angle = atan2(p.aimInputY, p.aimInputX)
             shouldShoot = if (p.pointerAiming) p.manualFiring else (p.manualFiring || aimMag > 0.30f)
         } else if (p.autoAimEnabled) {
             val helmet = p.armorPiece(ZombieArmorSlot.HELMET)
-            val range = 460f + helmet.effectiveRadarBonus(p.armorLevel(ZombieArmorSlot.HELMET))
+            val range = 460f + (helmet?.effectiveRadarBonus(p.armorLevel(ZombieArmorSlot.HELMET)) ?: 0f)
             val nearest = findBestAutoAimTarget(
                 fromX = p.x,
                 fromY = p.y,
@@ -1564,7 +1964,9 @@ class ZombieShooterEngine(
             if (nearest != null) {
                 p.lastAutoAimTargetId = nearest.id
                 p.angle = atan2(nearest.y - p.y, nearest.x - p.x)
-                shouldShoot = true
+                shouldShoot = if (unarmedNow) {
+                    hypot(nearest.x - p.x, nearest.y - p.y) <= FIST_REACH + nearest.radius + 4f
+                } else true
             } else {
                 p.lastAutoAimTargetId = -1
                 if (hypot(p.moveInputX, p.moveInputY) > 0.15f) {
@@ -1581,6 +1983,7 @@ class ZombieShooterEngine(
     }
 
     private fun completeReload(p: PlayerActor, slot: Int) {
+        if (p.weaponAt(slot) == null) return
         val maxMag = p.maxMagFor(slot)
         val cur = p.magAmmo[slot]
         val needed = (maxMag - cur).coerceAtLeast(0)
@@ -1595,9 +1998,90 @@ class ZombieShooterEngine(
         }
     }
 
+    private fun performFistAttack(p: PlayerActor, events: MutableList<ZombieSoundEvent>) {
+        p.punchSide = if (p.punchSide >= 0) -1 else 1
+        p.punchTimer = 0.20f
+        p.fireCooldown = (FIST_COOLDOWN / p.computeFireRateMul()).coerceAtLeast(0.16f)
+        p.shotsFired++
+
+        val dirX = cos(p.angle)
+        val dirY = sin(p.angle)
+        val isApPunch = p.loadout.selectedClass == ZombieClass.ASSAULT && p.apAmmoTimer > 0f
+        val apMul = if (isApPunch) 1f + p.loadout.skillRank(1) * 0.06f else 1f
+        val dmg = FIST_BASE_DAMAGE * p.computeDamageMul(null) * apMul
+        val critChance = p.computeCritChance(null)
+        val hitOriginX = p.x + dirX * (PLAYER_RADIUS + 14f)
+        val hitOriginY = p.y + dirY * (PLAYER_RADIUS + 14f)
+
+        var hits = 0
+        forEachDamageTarget { z ->
+            if (hits >= 2) return@forEachDamageTarget
+            val dx = z.x - p.x
+            val dy = z.y - p.y
+            val dist = hypot(dx, dy)
+            val reach = FIST_REACH + z.radius
+            if (dist > reach) return@forEachDamageTarget
+            if (dist > 1f) {
+                val dot = (dx * dirX + dy * dirY) / dist
+                if (dot < FIST_ARC_COS) return@forEachDamageTarget
+            }
+            if (!hasLineOfSight(p.x, p.y, z.x, z.y, 0f, z.radius)) return@forEachDamageTarget
+            hits++
+            p.shotsHit++
+            val nx = if (dist > 1f) dx / dist else dirX
+            val ny = if (dist > 1f) dy / dist else dirY
+            damageZombie(
+                z = z,
+                rawDamage = dmg,
+                knockback = FIST_KNOCKBACK,
+                dirX = nx,
+                dirY = ny,
+                critChance = critChance,
+                isPiercing = isApPunch,
+                isExplosive = false,
+                isPlasmaBurn = false,
+                stunSec = FIST_STUN_SEC,
+                ownerIndex = p.index,
+                events = events,
+                ignoreArmor = isApPunch
+            )
+        }
+
+        val fxCol = if (isApPunch) AP_TRACER_COLOR else p.loadout.selectedClass.accentColor
+        spawnParticles(hitOriginX, hitOriginY, if (hits > 0) 7 else 3, fxCol, 45f..145f)
+        if (hits == 0) {
+            emitSound(ZombieSoundEvent.DASH, events, hitOriginX, hitOriginY)
+        }
+    }
+
     private fun fireWeapon(p: PlayerActor, events: MutableList<ZombieSoundEvent>) {
         var slot = p.currentSlot
         var weapon = p.weaponAt(slot)
+
+        // Если текущий слот пуст или без патронов — пробуем переключиться на другой заряженный совместимый ствол
+        if (weapon == null || (p.magAmmo[slot] <= 0 && p.reserveAmmo[slot] == 0)) {
+            val altSlot = (0..2).firstOrNull { s ->
+                val w = p.weaponAt(s)
+                w != null && (p.magAmmo[s] > 0 || p.reserveAmmo[s] != 0)
+            }
+            if (altSlot != null) {
+                p.currentSlot = altSlot
+                slot = altSlot
+                weapon = p.weaponAt(altSlot)
+                if (p.index == localPlayerIndex && weapon != null) {
+                    addPopup(p.x, p.y - 28f, "ПУСТО → ${weapon.shortTitle}", Color(0xFFFBBF24))
+                }
+            } else {
+                // Полностью без оружия или все магазины пусты — бьём кулаками!
+                performFistAttack(p, events)
+                return
+            }
+        }
+
+        val activeWeapon = weapon ?: run {
+            performFistAttack(p, events)
+            return
+        }
 
         if (p.magAmmo[slot] <= 0) {
             if (p.reserveAmmo[slot] != 0) {
@@ -1605,40 +2089,40 @@ class ZombieShooterEngine(
                     emitSound(ZombieSoundEvent.RELOAD, events, p.x, p.y)
                 }
                 return
-            } else if (slot != 0) {
-                p.currentSlot = 0
-                slot = 0
-                weapon = p.weaponAt(0)
-                if (p.index == localPlayerIndex) {
-                    addPopup(p.x, p.y - 28f, "ПУСТО → ${weapon.shortTitle}", Color(0xFFFBBF24))
-                }
+            } else {
+                performFistAttack(p, events)
+                return
             }
         }
 
-        if (p.magAmmo[slot] <= 0) {
-            p.magAmmo[0] = p.maxMagFor(0)
-        }
         p.magAmmo[slot] = max(0, p.magAmmo[slot] - 1)
         p.shotsFired++
 
-        val tier = p.loadout.tierOf(weapon)
-        val lvl = p.loadout.weaponLevelOf(weapon)
-        p.fireCooldown = (weapon.effectiveFireInterval(tier, lvl) / p.computeFireRateMul()).coerceAtLeast(0.045f)
+        val tier = p.loadout.tierOf(activeWeapon)
+        val lvl = p.loadout.weaponLevelOf(activeWeapon)
+        p.fireCooldown = (activeWeapon.effectiveFireInterval(tier, lvl) / p.computeFireRateMul()).coerceAtLeast(0.045f)
         p.muzzleFlashTimer = 0.06f
 
         val barrelDist = PLAYER_RADIUS + 12f
         val muzzleX = p.x + cos(p.angle) * barrelDist
         val muzzleY = p.y + sin(p.angle) * barrelDist
 
-        val damage = weapon.effectiveDamage(tier, lvl) * p.computeDamageMul(weapon)
-        val critChance = p.computeCritChance(weapon)
+        // Окно бронебойных пуль Штурмовика определяется хостом строго по моменту выстрела
+        val isApShot = p.loadout.selectedClass == ZombieClass.ASSAULT && p.apAmmoTimer > 0f
+        val apDmgMul = if (isApShot) 1f + p.loadout.skillRank(1) * 0.06f else 1f
+        val damage = activeWeapon.effectiveDamage(tier, lvl) * p.computeDamageMul(activeWeapon) * apDmgMul
+        val critChance = p.computeCritChance(activeWeapon)
         val canConcuss = p.loadout.selectedClass == ZombieClass.HEAVY &&
             p.loadout.skillRank(1) > 0 &&
-            (weapon.category == ZombieWeaponCategory.SHOTGUN || weapon.category == ZombieWeaponCategory.LAUNCHER)
+            activeWeapon.isHeavyOrExplosive
 
-        val bulletRadius = bulletRadiusFor(weapon)
-        repeat(weapon.pellets) {
-            val spreadOffset = (random.nextFloat() - 0.5f) * 2f * weapon.spreadRad
+        val bulletRadius = bulletRadiusFor(activeWeapon)
+        val finalSpeed = if (isApShot) max(activeWeapon.bulletSpeed * 1.18f, 1080f) else activeWeapon.bulletSpeed
+        val finalPierce = if (isApShot) max(activeWeapon.basePierce, 24) else activeWeapon.basePierce
+        val finalColor = if (isApShot) AP_TRACER_COLOR else activeWeapon.tracerColor
+
+        repeat(activeWeapon.pellets) {
+            val spreadOffset = (random.nextFloat() - 0.5f) * 2f * activeWeapon.spreadRad
             val shotAngle = p.angle + spreadOffset
             bullets.add(
                 BulletEntity(
@@ -1646,28 +2130,29 @@ class ZombieShooterEngine(
                     y = muzzleY,
                     prevX = muzzleX,
                     prevY = muzzleY,
-                    vx = cos(shotAngle) * weapon.bulletSpeed,
-                    vy = sin(shotAngle) * weapon.bulletSpeed,
+                    vx = cos(shotAngle) * finalSpeed,
+                    vy = sin(shotAngle) * finalSpeed,
                     damage = damage,
-                    knockback = weapon.knockback,
+                    knockback = activeWeapon.knockback,
                     radius = bulletRadius,
-                    pierceLeft = weapon.basePierce,
-                    blastRadius = weapon.blastRadius,
-                    isPlasmaBurn = weapon.isPlasmaBurn,
+                    pierceLeft = finalPierce,
+                    blastRadius = activeWeapon.blastRadius,
+                    isPlasmaBurn = activeWeapon.isPlasmaBurn,
                     critChance = critChance,
                     canConcuss = canConcuss,
                     ownerIndex = p.index,
-                    color = weapon.tracerColor
+                    color = finalColor,
+                    isArmorPiercing = isApShot
                 )
             )
         }
 
-        if (weapon.category == ZombieWeaponCategory.LAUNCHER || weapon.category == ZombieWeaponCategory.SHOTGUN) {
-            if (p.index == localPlayerIndex) screenShake = max(screenShake, if (weapon.blastRadius > 0f) 0.25f else 0.14f)
+        if (activeWeapon.category == ZombieWeaponCategory.LAUNCHER || activeWeapon.category == ZombieWeaponCategory.SHOTGUN) {
+            if (p.index == localPlayerIndex) screenShake = max(screenShake, if (activeWeapon.blastRadius > 0f) 0.25f else 0.14f)
         }
 
-        spawnParticles(muzzleX, muzzleY, 3, weapon.tracerColor, 40f..140f)
-        emitSound(weapon.soundEvent, events, muzzleX, muzzleY)
+        spawnParticles(muzzleX, muzzleY, if (isApShot) 5 else 3, finalColor, 40f..160f)
+        emitSound(activeWeapon.soundEvent, events, muzzleX, muzzleY)
 
         // Автоматическая перезарядка сразу после последнего патрона
         if (p.magAmmo[slot] <= 0 && p.reserveAmmo[slot] != 0) {
@@ -1820,7 +2305,7 @@ class ZombieShooterEngine(
             isLocal = heroActor.index == localPlayerIndex,
             cls = heroActor.loadout.selectedClass,
             weapon = weapon,
-            weaponTier = heroActor.loadout.tierOf(weapon),
+            weaponTier = weapon?.let { heroActor.loadout.tierOf(it) } ?: ZombieItemTier.STANDARD,
             x = heroActor.x,
             y = heroActor.y,
             angle = heroActor.angle,
@@ -1865,9 +2350,10 @@ class ZombieShooterEngine(
                 spawnCooldown = (0.92f - wave * 0.045f - (pCount - 1) * 0.06f).coerceIn(0.20f, 0.92f)
             }
         } else if (zombies.isEmpty()) {
-            // Волна пройдена! Возрождаем павших тиммейтов на 50% HP, лечим живых на +15%
+            // Only Normal restores fallen players. On harder modes a teammate must help before bleedout.
             for (p in players) {
                 if (!p.alive || p.downed) {
+                    if (difficulty != ZombieDifficulty.NORMAL) continue
                     p.alive = true
                     p.downed = false
                     p.reviveProgress = 0f
@@ -1882,6 +2368,7 @@ class ZombieShooterEngine(
             score = (score + (wave * 75 * difficulty.rewardMul).roundToInt()).coerceAtMost(ZOMBIE_MAX_LEADERBOARD_SCORE)
             if (score > bestScore) bestScore = score
             emitSound(ZombieSoundEvent.WAVE_CLEAR, events, localPlayer.x, localPlayer.y)
+            if (wave == 1) grantStarterCase()
             waveBreakTimer = 3.0f
             waveBannerText = "ВОЛНА $wave ПРОЙДЕНА!"
             waveBannerTimer = 2.6f
@@ -1898,7 +2385,7 @@ class ZombieShooterEngine(
         val hpScale = (1f + (wave - 1) * 0.16f) * (1f + 0.35f * (pCount - 1)) * difficulty.hpMul
         val spdScale = (1f + min(0.40f, (wave - 1) * 0.025f)) * difficulty.speedMul
 
-        if (wave % 5 == 0 && !bossSpawnedThisWave) {
+        if (!bossSpawnedThisWave && wave % 5 == 0) {
             bossSpawnedThisWave = true
             val bossType = ZombieBossType.forWave(wave)
             val bossHp = bossType.baseHp * hpScale
@@ -1910,7 +2397,7 @@ class ZombieShooterEngine(
                     id = nextZombieId++,
                     x = bx,
                     y = by,
-                    kind = ZombieKind.RIOT_SHIELD,
+                    kind = if (bossType.isMiniBoss) ZombieKind.SHAMBLER else ZombieKind.RIOT_SHIELD,
                     bossType = bossType,
                     hp = bossHp,
                     maxHp = bossHp,
@@ -1939,7 +2426,8 @@ class ZombieShooterEngine(
 
         val eliteHpMul = if (eliteMod != ZombieEliteMod.NONE) 1.55f else 1.0f
         val eliteSpdMul = if (eliteMod == ZombieEliteMod.EXTRA_FAST) 1.35f else 1.0f
-        val hp = kind.baseHp * hpScale * eliteHpMul
+        val wave1Scale = if (wave == 1) 0.78f else 1.0f
+        val hp = kind.baseHp * wave1Scale * hpScale * eliteHpMul
 
         val zRadius = kind.radius * if (eliteMod != ZombieEliteMod.NONE) 1.12f else 1.0f
         var zx = jitterX
@@ -2056,7 +2544,8 @@ class ZombieShooterEngine(
 
             if (b.life <= 0f || b.x < 0f || b.x > WORLD_W || b.y < 0f || b.y > WORLD_H) {
                 if (b.blastRadius > 0f) {
-                    detonateArea(b.x, b.y, b.blastRadius, b.damage, if (b.canConcuss) 0.75f else 0.3f, b.ownerIndex, b.color)
+                    detonateArea(b.x, b.y, b.blastRadius, b.damage, if (b.canConcuss) 0.75f else 0.3f, b.ownerIndex, b.color, isHeavyGrenade = false, events = events)
+                    emitSound(ZombieSoundEvent.EXPLOSION, events, b.x, b.y)
                 }
                 bullets.removeAt(i)
                 continue
@@ -2074,8 +2563,8 @@ class ZombieShooterEngine(
             if (hitWall) {
                 wallHitCount++
                 if (b.blastRadius > 0f) {
-                    detonateArea(b.x, b.y, b.blastRadius, b.damage, if (b.canConcuss) 0.75f else 0.3f, b.ownerIndex, b.color)
-                    emitSound(ZombieSoundEvent.SHOT_ROCKET, events, b.x, b.y)
+                    detonateArea(b.x, b.y, b.blastRadius, b.damage, if (b.canConcuss) 0.75f else 0.3f, b.ownerIndex, b.color, isHeavyGrenade = false, events = events)
+                    emitSound(ZombieSoundEvent.EXPLOSION, events, b.x, b.y)
                 } else {
                     spawnParticles(b.x, b.y, 4, Color(0xFFFFE082), 40f..130f)
                 }
@@ -2119,12 +2608,14 @@ class ZombieShooterEngine(
                             damage = b.damage,
                             stunSec = if (b.canConcuss) 0.85f else 0.35f,
                             ownerIndex = b.ownerIndex,
-                            color = b.color
+                            color = b.color,
+                            isHeavyGrenade = false,
+                            events = events
                         )
-                        emitSound(ZombieSoundEvent.SHOT_ROCKET, events, b.x, b.y)
+                        emitSound(ZombieSoundEvent.EXPLOSION, events, b.x, b.y)
                         bulletConsumed = true
                     } else {
-                        val isPiercing = b.pierceLeft > 0
+                        val isPiercing = b.pierceLeft > 0 || b.isArmorPiercing
                         val bLen = hypot(b.vx, b.vy).coerceAtLeast(1f)
                         val dirX = b.vx / bLen
                         val dirY = b.vy / bLen
@@ -2140,8 +2631,12 @@ class ZombieShooterEngine(
                             isPlasmaBurn = b.isPlasmaBurn,
                             stunSec = if (b.canConcuss) 0.60f else 0f,
                             ownerIndex = b.ownerIndex,
-                            events = events
+                            events = events,
+                            ignoreArmor = b.isArmorPiercing
                         )
+                        if (b.isArmorPiercing) {
+                            spawnParticles(z.x, z.y, 4, AP_TRACER_COLOR, 70f..190f)
+                        }
                         if (b.remainingPierces <= 0) {
                             bulletConsumed = true
                         } else {
@@ -2174,8 +2669,8 @@ class ZombieShooterEngine(
             if (g.age >= FragGrenade.FUSE) {
                 grenades.removeAt(i)
                 if (events != null) {
-                    emitSound(ZombieSoundEvent.SHOT_ROCKET, events, g.x, g.y)
-                    detonateArea(g.x, g.y, FragGrenade.RADIUS, g.damage, 0.85f, g.ownerIndex, Color(0xFFFF784F))
+                    emitSound(ZombieSoundEvent.EXPLOSION, events, g.x, g.y)
+                    detonateArea(g.x, g.y, FragGrenade.RADIUS, g.damage, 0.90f, g.ownerIndex, Color(0xFFFF6A1A), isHeavyGrenade = true, events = events)
                 }
             }
         }
@@ -2191,6 +2686,54 @@ class ZombieShooterEngine(
         return false
     }
 
+    internal fun spawnVisualExplosion(
+        x: Float,
+        y: Float,
+        radius: Float,
+        color: Color,
+        isHeavyGrenade: Boolean = true,
+        applyCameraImpact: Boolean = true
+    ) {
+        if (explosions.size >= MAX_EXPLOSIONS) explosions.removeAt(0)
+        explosions.add(
+            ExplosionEffectEntity(
+                x = x,
+                y = y,
+                maxRadius = radius,
+                age = 0f,
+                duration = if (isHeavyGrenade) 0.72f else 0.56f,
+                isHeavyGrenade = isHeavyGrenade,
+                coreColor = Color(0xFFFFF8DC),
+                fireColor = color,
+                seed = (x.toInt() * 73856093) xor (y.toInt() * 19349663) xor (elapsedSec * 100f).toInt()
+            )
+        )
+        // Двойная ударная волна: быстрая сверхзвуковая белая + тяжёлая огненно-пылевая
+        spawnShockwave(x, y, radius * 1.18f, Color(0xFFFFF4D2), life = if (isHeavyGrenade) 0.24f else 0.20f)
+        spawnShockwave(x, y, radius * 1.02f, color, life = if (isHeavyGrenade) 0.44f else 0.34f)
+
+        val fxScale = if (reducedEffects) 0.55f else 1.0f
+        val sparkCount = ((if (isHeavyGrenade) 26 else 16) * fxScale).roundToInt().coerceAtLeast(8)
+        val smokeCount = ((if (isHeavyGrenade) 14 else 8) * fxScale).roundToInt().coerceAtLeast(4)
+        // Раскалённые осколки и огненные брызги
+        spawnParticles(x, y, sparkCount, Color(0xFFFFB03A), 130f..420f)
+        spawnParticles(x, y, (sparkCount / 2).coerceAtLeast(4), Color(0xFFFFF3C4), 180f..480f)
+        // Густой тёмный дым и сажа
+        spawnParticles(x, y, smokeCount, Color(0xFF252221), 32f..125f)
+        // Рваная обугленная воронка-кратер на полу
+        addDecal(x, y, radius * (if (isHeavyGrenade) 0.56f else 0.46f), Color(0xFF141110), isCrater = true)
+
+        if (applyCameraImpact) {
+            val distToLocal = hypot(localPlayer.x - x, localPlayer.y - y)
+            val prox = (1f - max(0f, distToLocal - 260f) / 560f).coerceIn(0.45f, 1.0f)
+            val shakeBoost = (if (isHeavyGrenade) 0.96f else 0.72f) * prox
+            screenShake = max(screenShake, shakeBoost)
+            if (!reducedEffects) {
+                blastFlash = max(blastFlash, (if (isHeavyGrenade) 0.22f else 0.13f) * prox)
+            }
+        }
+    }
+
     private fun detonateArea(
         x: Float,
         y: Float,
@@ -2198,14 +2741,14 @@ class ZombieShooterEngine(
         damage: Float,
         stunSec: Float,
         ownerIndex: Int,
-        color: Color
+        color: Color,
+        isHeavyGrenade: Boolean = false,
+        events: MutableList<ZombieSoundEvent>? = null
     ) {
-        spawnShockwave(x, y, radius, color)
-        spawnParticles(x, y, 18, color, 80f..260f)
-        addDecal(x, y, radius * 0.45f, Color(0xFF1F1614))
-        if (ownerIndex == localPlayerIndex) screenShake = max(screenShake, 0.34f)
+        val isLocalImpact = ownerIndex == localPlayerIndex || hypot(localPlayer.x - x, localPlayer.y - y) < 420f
+        spawnVisualExplosion(x, y, radius, color, isHeavyGrenade = isHeavyGrenade, applyCameraImpact = isLocalImpact)
 
-        scratchEvents.clear()
+        val targetEvents = events ?: scratchEvents.also { it.clear() }
         forEachDamageTarget { z ->
             val d = hypot(z.x - x, z.y - y)
             if (d <= radius + z.radius) {
@@ -2215,18 +2758,23 @@ class ZombieShooterEngine(
                 damageZombie(
                     z = z,
                     rawDamage = damage * falloff,
-                    knockback = 240f * falloff,
+                    knockback = (if (isHeavyGrenade) 360f else 260f) * falloff,
                     dirX = dx,
                     dirY = dy,
-                    critChance = 0.08f,
+                    critChance = if (isHeavyGrenade) 0.14f else 0.08f,
                     isPiercing = true,
                     isExplosive = true,
                     isPlasmaBurn = false,
                     stunSec = stunSec,
                     ownerIndex = ownerIndex,
-                    events = scratchEvents
+                    events = targetEvents
                 )
             }
+        }
+
+        // Короткий 40 мс хит-стоп ПОСЛЕ нанесения урона и событий детонации (только в соло!)
+        if (!isCoopMatch && isLocalImpact && !reducedEffects) {
+            hitStopTimer = max(hitStopTimer, if (isHeavyGrenade) 0.042f else 0.026f)
         }
     }
 
@@ -2237,8 +2785,8 @@ class ZombieShooterEngine(
 
         when (barrel.kind) {
             ZombieBarrelKind.EXPLOSIVE -> {
-                detonateArea(barrel.x, barrel.y, 110f, 220f, 0.7f, ownerIndex, Color(0xFFFF6B35))
-                emitSound(ZombieSoundEvent.SHOT_ROCKET, events, barrel.x, barrel.y)
+                emitSound(ZombieSoundEvent.EXPLOSION, events, barrel.x, barrel.y)
+                detonateArea(barrel.x, barrel.y, 118f, 220f, 0.7f, ownerIndex, Color(0xFFFF6B35), isHeavyGrenade = true, events = events)
                 for (p in players) {
                     if (p.alive && !p.downed && hypot(p.x - barrel.x, p.y - barrel.y) <= 85f) {
                         damagePlayer(p, 18, events, sourceX = barrel.x, sourceY = barrel.y, cause = ZombieDeathCause.EXPLOSION)
@@ -2252,11 +2800,233 @@ class ZombieShooterEngine(
                     val d = hypot(z.x - barrel.x, z.y - barrel.y)
                     if (d <= 125f + z.radius) {
                         z.cryoTimer = max(z.cryoTimer, 4.5f)
-                        damageZombie(z, 65f, 90f, 0f, 0f, 0f, isPiercing = true, isExplosive = true, isPlasmaBurn = false, stunSec = 0.35f, ownerIndex = ownerIndex, events = events)
+                        val dx = if (d > 1f) (z.x - barrel.x) / d else 1f
+                        val dy = if (d > 1f) (z.y - barrel.y) / d else 0f
+                        damageZombie(z, 65f, 90f, dx, dy, 0f, isPiercing = true, isExplosive = true, isPlasmaBurn = false, stunSec = 0.35f, ownerIndex = ownerIndex, events = events)
                     }
                 }
             }
         }
+    }
+
+    private fun bloodPrimaryFor(kind: ZombieKind?, bossType: ZombieBossType?): Color = when {
+        bossType == ZombieBossType.REGURGITATOR || kind == ZombieKind.BLOATER || kind == ZombieKind.SPITTER -> Color(0xFF7A141D)
+        kind == ZombieKind.NECRO_SPAWNER -> Color(0xFF62112B)
+        else -> Color(0xFFA8141E)
+    }
+
+    private fun bloodAccentFor(kind: ZombieKind?, bossType: ZombieBossType?): Color = when {
+        bossType == ZombieBossType.REGURGITATOR || kind == ZombieKind.BLOATER || kind == ZombieKind.SPITTER -> Color(0xFF8CA82F)
+        kind == ZombieKind.NECRO_SPAWNER -> Color(0xFF7E22CE)
+        else -> Color(0xFFDC2626)
+    }
+
+    private fun bloodStainFor(kind: ZombieKind?, bossType: ZombieBossType?): Color = when {
+        bossType == ZombieBossType.REGURGITATOR || kind == ZombieKind.BLOATER || kind == ZombieKind.SPITTER -> Color(0xFF282B14)
+        kind == ZombieKind.NECRO_SPAWNER -> Color(0xFF221026)
+        else -> Color(0xFF3A0A0E)
+    }
+
+    private fun bloodPrimaryFor(z: ZombieEntity): Color = bloodPrimaryFor(z.kind, z.bossType)
+
+    private fun bloodAccentFor(z: ZombieEntity): Color = bloodAccentFor(z.kind, z.bossType)
+
+    private fun bloodStainFor(z: ZombieEntity): Color = bloodStainFor(z.kind, z.bossType)
+
+    /**
+     * Разовый всплеск частиц крови/кислоты и пятно на полу при убийстве зомби на клиенте гостя
+     * (аналогичен эффекту на хосте, не зависит от звука и работает даже после удаления сущности).
+     */
+    internal fun spawnClientZombieDeathSplash(
+        x: Float,
+        y: Float,
+        kind: ZombieKind? = null,
+        bossType: ZombieBossType? = null,
+        radius: Float = 15f,
+        densityScale: Float = 1f
+    ) {
+        val isBoss = bossType != null
+        val burstColor = bloodPrimaryFor(kind, bossType)
+        val accentColor = bloodAccentFor(kind, bossType)
+        val stainColor = bloodStainFor(kind, bossType)
+        val scale = densityScale.coerceIn(0.40f, 1f)
+
+        val mainCount = (when {
+            isBoss -> if (reducedEffects) 18 else 34
+            reducedEffects -> 8
+            else -> 14
+        } * scale).roundToInt().coerceAtLeast(4)
+        val sprayCount = (when {
+            isBoss -> if (reducedEffects) 8 else 14
+            reducedEffects -> 4
+            else -> 8
+        } * scale).roundToInt().coerceAtLeast(3)
+        spawnParticles(x, y, mainCount, burstColor, 55f..255f)
+        repeat(sprayCount) { idx ->
+            if (particles.size >= 210) particles.removeAt(0)
+            val ang = random.nextFloat() * 2f * PI.toFloat()
+            val spd = 85f + random.nextFloat() * 165f
+            val life = 0.22f + random.nextFloat() * 0.26f
+            particles.add(
+                ParticleEntity(
+                    x = x + (random.nextFloat() - 0.5f) * 6f,
+                    y = y + (random.nextFloat() - 0.5f) * 6f,
+                    vx = cos(ang) * spd,
+                    vy = sin(ang) * spd,
+                    life = life,
+                    maxLife = life,
+                    radius = if (idx % 2 == 0) 1.8f + random.nextFloat() * 1.4f else 2.2f + random.nextFloat() * 1.8f,
+                    color = accentColor
+                )
+            )
+        }
+        addDecal(
+            x = x.coerceIn(10f, WORLD_W - 10f),
+            y = y.coerceIn(10f, WORLD_H - 10f),
+            radius = radius.coerceAtLeast(12f) * (if (isBoss) 1.18f else 0.96f),
+            color = stainColor,
+            isCrater = false
+        )
+    }
+
+    internal fun triggerClientBossPhase2Visual(x: Float, y: Float, radius: Float, boss: ZombieBossType) {
+        spawnShockwave(x, y, 150f, boss.accentColor)
+        addPopup(x, y - radius - 14f, "${boss.title}: ЯРОСТЬ!", boss.accentColor)
+    }
+
+    private fun gibSkinFor(kind: ZombieKind, bossType: ZombieBossType?): Color = when {
+        bossType == ZombieBossType.REGURGITATOR -> Color(0xFF4F5947)
+        bossType == ZombieBossType.DEVASTATOR -> Color(0xFF3E4652)
+        bossType == ZombieBossType.WICKER_APEX -> Color(0xFF3A242B)
+        kind == ZombieKind.RUNNER -> Color(0xFF8E7A72)
+        kind == ZombieKind.BLOATER -> Color(0xFF5A6650)
+        kind == ZombieKind.SPITTER -> Color(0xFF747D64)
+        kind == ZombieKind.RIOT_SHIELD -> Color(0xFF6B7369)
+        kind == ZombieKind.STALKER -> Color(0xFF353D47)
+        kind == ZombieKind.NECRO_SPAWNER -> Color(0xFF7B7670)
+        else -> Color(0xFF788272)
+    }
+
+    private fun gibSleeveFor(kind: ZombieKind, bossType: ZombieBossType?): Color = when {
+        bossType != null -> Color(0xFF2B313B)
+        kind == ZombieKind.RUNNER -> Color(0xFF3C1C20)
+        kind == ZombieKind.RIOT_SHIELD -> Color(0xFF2C333D)
+        kind == ZombieKind.STALKER -> Color(0xFF1B2026)
+        kind == ZombieKind.NECRO_SPAWNER -> Color(0xFF2B1F32)
+        else -> Color(0xFF393E37)
+    }
+
+    private fun spawnDirectionalBloodSpray(
+        z: ZombieEntity,
+        dirX: Float,
+        dirY: Float,
+        count: Int,
+        speedMin: Float,
+        speedMax: Float,
+        leaveFloorDrop: Boolean
+    ) {
+        val len = hypot(dirX, dirY)
+        val bx = if (len > 0.01f) dirX / len else cos(z.angle + PI.toFloat())
+        val by = if (len > 0.01f) dirY / len else sin(z.angle + PI.toFloat())
+        val baseAng = atan2(by, bx)
+        val primary = bloodPrimaryFor(z)
+        val bright = bloodAccentFor(z)
+        val effectiveCount = if (reducedEffects) (count / 2).coerceAtLeast(2) else count
+
+        val originX = z.x + bx * z.radius * 0.42f
+        val originY = z.y + by * z.radius * 0.42f
+        repeat(effectiveCount) { idx ->
+            if (particles.size >= 210) particles.removeAt(0)
+            val spread = (random.nextFloat() - 0.5f) * 0.92f
+            val a = baseAng + spread
+            val spd = speedMin + random.nextFloat() * (speedMax - speedMin)
+            val isBright = idx % 3 == 0
+            val life = 0.22f + random.nextFloat() * 0.26f
+            particles.add(
+                ParticleEntity(
+                    x = originX + (random.nextFloat() - 0.5f) * 4f,
+                    y = originY + (random.nextFloat() - 0.5f) * 4f,
+                    vx = cos(a) * spd,
+                    vy = sin(a) * spd,
+                    life = life,
+                    maxLife = life,
+                    radius = if (isBright) 1.7f + random.nextFloat() * 1.4f else 2.2f + random.nextFloat() * 1.9f,
+                    color = if (isBright) bright else primary
+                )
+            )
+        }
+        if (leaveFloorDrop) {
+            val dropDist = z.radius * 0.85f + 6f + random.nextFloat() * 18f
+            val sx = (z.x + bx * dropDist).coerceIn(10f, WORLD_W - 10f)
+            val sy = (z.y + by * dropDist).coerceIn(10f, WORLD_H - 10f)
+            addDecal(
+                x = sx,
+                y = sy,
+                radius = 4.5f + random.nextFloat() * 4.5f,
+                color = bloodStainFor(z),
+                isCrater = false,
+                dirAngle = baseAng
+            )
+        }
+    }
+
+    internal fun spawnSeveredGib(
+        x: Float,
+        y: Float,
+        dirX: Float,
+        dirY: Float,
+        kind: ZombieGibKind,
+        zKind: ZombieKind,
+        bossType: ZombieBossType?,
+        zRadius: Float,
+        impulseBoost: Float = 1.0f
+    ) {
+        if (gibs.size >= MAX_GIBS) gibs.removeAt(0)
+        val len = hypot(dirX, dirY)
+        val nx = if (len > 0.01f) dirX / len else cos(random.nextFloat() * 2f * PI.toFloat())
+        val ny = if (len > 0.01f) dirY / len else sin(random.nextFloat() * 2f * PI.toFloat())
+        val spreadAng = atan2(ny, nx) + (random.nextFloat() - 0.5f) * 1.15f
+        val spd = (95f + random.nextFloat() * 165f) * impulseBoost
+        val skin = gibSkinFor(zKind, bossType)
+        val sleeve = gibSleeveFor(zKind, bossType)
+        val blood = when {
+            bossType == ZombieBossType.REGURGITATOR || zKind == ZombieKind.BLOATER || zKind == ZombieKind.SPITTER -> Color(0xFF6B171D)
+            zKind == ZombieKind.NECRO_SPAWNER -> Color(0xFF5A1636)
+            else -> Color(0xFF8F121B)
+        }
+        val accent = when {
+            kind == ZombieGibKind.SHIELD_SHARD -> Color(0xFF94A3B8)
+            zKind == ZombieKind.STALKER -> Color(0xFFCBD5E1)
+            zKind == ZombieKind.SPITTER || zKind == ZombieKind.BLOATER -> Color(0xFF9EB53F)
+            else -> Color(0xFFD6CEC2)
+        }
+        val gibRadius = when (kind) {
+            ZombieGibKind.ARM -> zRadius * 0.52f
+            ZombieGibKind.HEAD -> zRadius * 0.44f
+            ZombieGibKind.SHIELD_SHARD -> zRadius * 0.42f
+            ZombieGibKind.CHUNK -> zRadius * (0.24f + random.nextFloat() * 0.16f)
+        }
+        val maxLife = if (reducedEffects) 6.5f else 11.5f
+        gibs.add(
+            SeveredGibEntity(
+                x = x.coerceIn(10f, WORLD_W - 10f),
+                y = y.coerceIn(10f, WORLD_H - 10f),
+                vx = cos(spreadAng) * spd,
+                vy = sin(spreadAng) * spd,
+                height = 6f + random.nextFloat() * 6f,
+                vz = (110f + random.nextFloat() * 95f) * impulseBoost.coerceAtMost(1.45f),
+                angle = random.nextFloat() * 2f * PI.toFloat(),
+                angularVel = (if (random.nextBoolean()) 1f else -1f) * (6f + random.nextFloat() * 10f),
+                kind = kind,
+                radius = gibRadius,
+                skinColor = skin,
+                sleeveColor = sleeve,
+                bloodColor = blood,
+                accentColor = accent,
+                life = maxLife,
+                maxLife = maxLife
+            )
+        )
     }
 
     private fun damageZombie(
@@ -2271,7 +3041,8 @@ class ZombieShooterEngine(
         isPlasmaBurn: Boolean,
         stunSec: Float,
         ownerIndex: Int,
-        events: MutableList<ZombieSoundEvent>
+        events: MutableList<ZombieSoundEvent>,
+        ignoreArmor: Boolean = false
     ) {
         var dmg = rawDamage
         var isCrit = false
@@ -2281,24 +3052,29 @@ class ZombieShooterEngine(
             players.getOrNull(ownerIndex)?.let { it.crits++ }
         }
 
-        // Бронезомби (RIOT_SHIELD) блокирует 60% урона от лобовых непробивающих атак
-        if (z.kind == ZombieKind.RIOT_SHIELD && !z.isBoss && !isPiercing && !isExplosive && z.cryoTimer <= 0f) {
+        // Бронезомби (RIOT_SHIELD) блокирует 60% урона от лобовых непробивающих атак; ББ-пули игнорируют любую броню и щиты!
+        var shieldBlocked = false
+        if (!ignoreArmor && z.kind == ZombieKind.RIOT_SHIELD && !z.isBoss && !isPiercing && !isExplosive && z.cryoTimer <= 0f) {
             val dot = dirX * cos(z.angle) + dirY * sin(z.angle)
             if (dot < -0.25f) {
                 dmg *= 0.40f
+                shieldBlocked = true
                 if (popups.size < 20) addPopup(z.x, z.y - z.radius - 6f, "ЩИТ", Color(0xFF94A3B8))
             }
         }
 
-        if (z.eliteMod == ZombieEliteMod.ARMORED && z.cryoTimer <= 0f) {
+        if (!ignoreArmor && z.eliteMod == ZombieEliteMod.ARMORED && z.cryoTimer <= 0f) {
             dmg *= 0.72f
         }
-        if (z.bossType == ZombieBossType.DEVASTATOR && z.bossShieldTimer > 0f && !isExplosive) {
+        if (!ignoreArmor && z.bossType == ZombieBossType.DEVASTATOR && z.bossShieldTimer > 0f && !isExplosive) {
             dmg *= 0.65f
+            shieldBlocked = true
         }
 
+        val prevHpRatio = (z.hp / z.maxHp.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val actualDmg = dmg.coerceAtLeast(1f)
         z.hp -= actualDmg
+        val newHpRatio = (z.hp / z.maxHp.coerceAtLeast(1f)).coerceIn(0f, 1f)
         z.hitFlash = 0.12f
 
         val kbScale = if (z.isBoss) 0.14f else if (z.kind == ZombieKind.RIOT_SHIELD || z.kind == ZombieKind.BLOATER) 0.35f else 1.0f
@@ -2317,23 +3093,113 @@ class ZombieShooterEngine(
             z.burnDps = max(z.burnDps, 18f)
         }
 
-        val dmgPopupColor = if (isCrit) Color(0xFFFACC15) else Color.White
-        addPopup(
-            z.x + (random.nextFloat() - 0.5f) * 14f,
-            z.y - z.radius - 4f,
-            "${actualDmg.roundToInt()}${if (isCrit) "!" else ""}",
-            dmgPopupColor,
-            isCrit = isCrit
-        )
+        // Искры при рикошете по щиту/броне ИЛИ направленный веер крови при попадании по плоти
+        if (shieldBlocked) {
+            val sx = z.x - dirX * z.radius * 0.75f
+            val sy = z.y - dirY * z.radius * 0.75f
+            spawnParticles(sx, sy, if (reducedEffects) 4 else 7, Color(0xFFFDE047), 90f..240f)
+            spawnParticles(sx, sy, 3, Color(0xFFE2E8F0), 60f..170f)
+            if ((z.limbFlags and LIMB_ARMOR_DAMAGED) == 0 && newHpRatio < 0.68f) {
+                z.limbFlags = z.limbFlags or LIMB_ARMOR_DAMAGED
+                spawnSeveredGib(sx, sy, -dirX, -dirY, ZombieGibKind.SHIELD_SHARD, z.kind, z.bossType, z.radius, 0.95f)
+            }
+        } else {
+            val sprayCount = when {
+                isExplosive -> 10
+                isCrit -> 9
+                actualDmg >= z.maxHp * 0.28f -> 7
+                else -> 5
+            }
+            spawnDirectionalBloodSpray(
+                z = z,
+                dirX = dirX,
+                dirY = dirY,
+                count = sprayCount,
+                speedMin = 65f,
+                speedMax = if (isCrit || isExplosive) 235f else 170f,
+                leaveFloorDrop = isCrit || isExplosive || random.nextFloat() < 0.58f
+            )
+        }
+
+        // Прогрессивное повреждение брони и отрывание конечностей у живых зомби
+        var severedLimbNow = false
+        if (z.hp > 0f) {
+            if (z.isBoss) {
+                if ((z.limbFlags and LIMB_ARMOR_DAMAGED) == 0 && newHpRatio < 0.60f) {
+                    z.limbFlags = z.limbFlags or LIMB_ARMOR_DAMAGED
+                    spawnSeveredGib(z.x, z.y, dirX, dirY, ZombieGibKind.SHIELD_SHARD, z.kind, z.bossType, z.radius * 0.65f, 1.15f)
+                    spawnDirectionalBloodSpray(z, dirX, dirY, 10, 90f, 240f, leaveFloorDrop = true)
+                    severedLimbNow = true
+                }
+            } else if (!shieldBlocked) {
+                // Определяем, в какую сторону зомби пришлось попадание (левое vs правое плечо)
+                val sideCross = dirX * sin(z.angle) - dirY * cos(z.angle)
+                val preferLeft = if (abs(sideCross) > 0.12f) sideCross < 0f else random.nextBoolean()
+                val heavyImpact = isCrit || isExplosive || actualDmg >= z.maxHp * 0.28f
+                val crossedFirstArm = prevHpRatio >= 0.65f && newHpRatio < 0.65f
+                val crossedSecondArm = prevHpRatio >= 0.34f && newHpRatio < 0.34f
+
+                if (z.lostArmCount == 0 && (crossedFirstArm || (heavyImpact && newHpRatio < 0.78f))) {
+                    val armFlag = if (preferLeft) LIMB_LEFT_ARM_LOST else LIMB_RIGHT_ARM_LOST
+                    if (z.kind != ZombieKind.RIOT_SHIELD || isExplosive || newHpRatio < 0.45f) {
+                        z.limbFlags = z.limbFlags or armFlag
+                        severedLimbNow = true
+                    }
+                } else if (z.lostArmCount == 1 && (crossedSecondArm || (heavyImpact && newHpRatio < 0.42f)) && z.kind != ZombieKind.RIOT_SHIELD) {
+                    val armFlag = if (z.hasLeftArm) LIMB_LEFT_ARM_LOST else LIMB_RIGHT_ARM_LOST
+                    z.limbFlags = z.limbFlags or armFlag
+                    severedLimbNow = true
+                }
+
+                if (severedLimbNow) {
+                    val perpSign = if (preferLeft) -1f else 1f
+                    val px = -sin(z.angle) * perpSign
+                    val py = cos(z.angle) * perpSign
+                    spawnSeveredGib(
+                        x = z.x + px * z.radius * 0.65f,
+                        y = z.y + py * z.radius * 0.65f,
+                        dirX = dirX * 0.7f + px * 0.7f,
+                        dirY = dirY * 0.7f + py * 0.7f,
+                        kind = ZombieGibKind.ARM,
+                        zKind = z.kind,
+                        bossType = null,
+                        zRadius = z.radius,
+                        impulseBoost = if (isExplosive) 1.35f else 1.0f
+                    )
+                    spawnDirectionalBloodSpray(z, dirX, dirY, 10, 80f, 225f, leaveFloorDrop = true)
+                    emitSound(ZombieSoundEvent.DISMEMBER, events, z.x, z.y)
+                }
+            }
+        }
 
         if (z.hp <= 0f) {
-            handleZombieDeath(z, ownerIndex, events)
-        } else {
+            handleZombieDeath(
+                z = z,
+                ownerIndex = ownerIndex,
+                events = events,
+                killDirX = dirX,
+                killDirY = dirY,
+                isExplosiveKill = isExplosive,
+                isCritKill = isCrit,
+                overkill = (-z.hp).coerceAtLeast(0f)
+            )
+        } else if (shieldBlocked) {
+            emitSound(ZombieSoundEvent.SHIELD_RICOCHET, events, z.x, z.y)
+        } else if (!severedLimbNow) {
             emitSound(ZombieSoundEvent.HIT, events, z.x, z.y)
         }
     }
 
-    private fun handleZombieDeath(z: ZombieEntity, ownerIndex: Int, events: MutableList<ZombieSoundEvent>) {
+    private fun handleZombieDeath(
+        z: ZombieEntity,
+        ownerIndex: Int,
+        events: MutableList<ZombieSoundEvent>,
+        killDirX: Float = 0f,
+        killDirY: Float = 0f,
+        isExplosiveKill: Boolean = false,
+        isCritKill: Boolean = false,
+        overkill: Float = 0f
+    ) {
         if (z.dead) return
         z.dead = true
         cancelZombieAttack(z)
@@ -2358,28 +3224,22 @@ class ZombieShooterEngine(
 
         val xpGain = (baseXp * mult).roundToInt()
         val credGain = (baseCredits * mult).roundToInt()
+        val activeCount = players.count { it.alive || it.downed }.coerceIn(1, 4)
+        val ownerCredShare = if (activeCount <= 1) 1.0f else 0.95f
+        val allyCredShare = if (activeCount <= 1) 1.0f else (0.65f / (activeCount - 1)).coerceIn(0.22f, 0.50f)
         players.forEach { p ->
             if (p.alive || p.downed) {
-                val share = if (p.index == ownerIndex) 1.0f else 0.65f
-                p.xpEarned += (xpGain * share).roundToInt()
-                p.creditsEarned += (credGain * share).roundToInt()
+                val xpShare = if (p.index == ownerIndex) 1.0f else 0.65f
+                val credShare = if (p.index == ownerIndex) ownerCredShare else allyCredShare
+                p.xpEarned += (xpGain * xpShare).roundToInt()
+                p.creditsEarned += (credGain * credShare).roundToInt()
             }
         }
 
-        // Толстяк (BLOATER) взрывается при смерти кислотной лужей!
+        // Толстяк (BLOATER) взрывается при смерти органической кислотной лужей!
         if (z.kind == ZombieKind.BLOATER && !z.isBoss) {
             spawnShockwave(z.x, z.y, 95f, Color(0xFF4ADE80))
-            hazardPools.add(
-                HazardPoolEntity(
-                    kind = HazardPoolKind.ACID,
-                    x = z.x,
-                    y = z.y,
-                    radius = 85f,
-                    life = 4.5f,
-                    maxLife = 4.5f,
-                    dps = 14f * difficulty.damageMul
-                )
-            )
+            spawnAcidPool(z.x, z.y, radius = 82f, duration = 4.5f, dps = 14f * difficulty.damageMul)
             for (p in players) {
                 if (p.alive && !p.downed && hypot(p.x - z.x, p.y - z.y) <= 95f) {
                     damagePlayer(
@@ -2394,28 +3254,162 @@ class ZombieShooterEngine(
             }
             forEachDamageTarget { other ->
                 if (hypot(other.x - z.x, other.y - z.y) <= 95f) {
-                    damageZombie(other, 38f, 110f, 0f, 0f, 0f, true, true, false, 0f, ownerIndex, events)
+                    val d = hypot(other.x - z.x, other.y - z.y).coerceAtLeast(1f)
+                    damageZombie(other, 38f, 110f, (other.x - z.x) / d, (other.y - z.y) / d, 0f, true, true, false, 0f, ownerIndex, events)
                 }
             }
         }
 
-        val burstColor = z.bossType?.accentColor ?: if (z.kind == ZombieKind.BLOATER) Color(0xFF4ADE80) else Color(0xFF2EE59D)
-        spawnParticles(z.x, z.y, if (z.isBoss) 32 else 12, burstColor, 50f..220f)
-        addDecal(z.x, z.y, z.radius * 0.9f, Color(0xFF233022))
+        val burstColor = bloodPrimaryFor(z)
+        val stainColor = bloodStainFor(z)
+        val hasDir = hypot(killDirX, killDirY) > 0.05f
+        val dAngle = if (hasDir) atan2(killDirY, killDirX) else Float.NaN
+        val violentGib = isExplosiveKill || isCritKill || overkill >= z.maxHp * 0.45f || z.isBoss
+
+        spawnParticles(z.x, z.y, if (z.isBoss) 34 else if (violentGib) 18 else 12, burstColor, 55f..255f)
+        if (hasDir) {
+            spawnDirectionalBloodSpray(z, killDirX, killDirY, if (violentGib) 12 else 7, 90f, 260f, leaveFloorDrop = true)
+        }
+        addDecal(z.x, z.y, z.radius * (if (violentGib) 1.18f else 0.92f), stainColor, isCrater = false, dirAngle = dAngle)
+
+        // Разрыв на конечности/голову/ошмётки при гибели
+        val boost = if (isExplosiveKill) 1.55f else if (isCritKill) 1.25f else 0.95f
+        if (isExplosiveKill || z.isBoss) {
+            // Эпицентр взрыва или смерть босса: разлетаются уцелевшие руки, голова и куски мяса!
+            if (z.hasLeftArm) spawnSeveredGib(z.x, z.y, killDirX - 0.4f, killDirY - 0.5f, ZombieGibKind.ARM, z.kind, z.bossType, z.radius, boost)
+            if (z.hasRightArm) spawnSeveredGib(z.x, z.y, killDirX + 0.4f, killDirY + 0.5f, ZombieGibKind.ARM, z.kind, z.bossType, z.radius, boost)
+            spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.HEAD, z.kind, z.bossType, z.radius, boost * 1.1f)
+            val chunks = if (z.isBoss) 6 else if (reducedEffects) 2 else 4
+            repeat(chunks) {
+                spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.CHUNK, z.kind, z.bossType, z.radius, boost)
+            }
+            if (z.kind == ZombieKind.RIOT_SHIELD || z.bossType == ZombieBossType.DEVASTATOR) {
+                spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.SHIELD_SHARD, z.kind, z.bossType, z.radius, boost)
+            }
+            emitSound(ZombieSoundEvent.DISMEMBER, events, z.x, z.y)
+        } else if (isCritKill || overkill >= z.maxHp * 0.45f) {
+            // Крит / выстрел дробовика в упор: отрыв головы + 1–2 ошмётка
+            spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.HEAD, z.kind, null, z.radius, boost)
+            spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.CHUNK, z.kind, null, z.radius, boost * 0.9f)
+            if (z.hasLeftArm || z.hasRightArm) {
+                spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.ARM, z.kind, null, z.radius, boost * 0.85f)
+            }
+            emitSound(ZombieSoundEvent.DISMEMBER, events, z.x, z.y)
+        } else {
+            // Обычная гибель: 1–2 куска плоти или уцелевшая конечность
+            if (random.nextFloat() < 0.48f && (z.hasLeftArm || z.hasRightArm)) {
+                spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.ARM, z.kind, null, z.radius, 0.85f)
+            } else {
+                spawnSeveredGib(z.x, z.y, killDirX, killDirY, ZombieGibKind.CHUNK, z.kind, null, z.radius, 0.85f)
+            }
+        }
 
         if (z.isBoss) {
-            strongboxesEarned++
-            pickups.add(PickupEntity(nextPickupId++, z.x, z.y, ZombiePickupKind.STRONGBOX))
+            val bossType = z.bossType!!
+            val caseTier = ZombieCaseTier.forBoss(bossType, wave, difficulty)
+            val grantId = "case_${runGrantSeed}_w${wave}_b${z.id}"
+            recordBossCaseDrop(
+                grantId = grantId,
+                tier = caseTier,
+                bossType = bossType,
+                waveNum = wave,
+                x = z.x,
+                y = z.y,
+                emitNetEvent = isCoopMatch && isAuthoritativeHost
+            )
             pickups.add(PickupEntity(nextPickupId++, (z.x + 28f).coerceAtMost(WORLD_W - 24f), z.y, ZombiePickupKind.AMMO_CRATE))
-            if (ownerIndex == localPlayerIndex) screenShake = max(screenShake, 0.50f)
+            if (ownerIndex == localPlayerIndex) screenShake = max(screenShake, 0.55f)
         } else if (z.isElite) {
-            pickups.add(PickupEntity(nextPickupId++, z.x, z.y, ZombiePickupKind.STRONGBOX))
-            strongboxesEarned++
+            if (random.nextFloat() < 0.22f) {
+                pickups.add(PickupEntity(nextPickupId++, z.x, z.y, ZombiePickupKind.STRONGBOX))
+                strongboxesEarned++
+            } else {
+                maybeDropPickup(z.x, z.y)
+            }
         } else {
             maybeDropPickup(z.x, z.y)
         }
 
         emitSound(ZombieSoundEvent.KILL, events, z.x, z.y)
+    }
+
+    private fun grantStarterCase() {
+        if (!starterCasePending) return
+        starterCasePending = false
+        recordBossCaseDrop("starter_$runGrantSeed", ZombieCaseTier.FIELD, null, 1, playerX, playerY, false)
+    }
+
+    internal fun recordBossCaseDrop(
+        grantId: String,
+        tier: ZombieCaseTier,
+        bossType: ZombieBossType?,
+        waveNum: Int,
+        x: Float,
+        y: Float,
+        emitNetEvent: Boolean
+    ): Boolean {
+        val cleanId = grantId.trim()
+        if (cleanId.isEmpty()) return false
+        if (earnedRunCases.any { it.id == cleanId }) return false
+        earnedRunCases.add(
+            ZombieLootCase(
+                id = cleanId,
+                tier = tier,
+                sourceBoss = bossType,
+                wave = waveNum.coerceAtLeast(1),
+                earnedAtMs = System.currentTimeMillis()
+            )
+        )
+        strongboxesEarned++
+        if (bossCaseDrops.size >= 8) bossCaseDrops.removeAt(0)
+        bossCaseDrops.add(
+            BossCaseDropEntity(
+                id = cleanId,
+                x = x.coerceIn(24f, WORLD_W - 24f),
+                y = y.coerceIn(24f, WORLD_H - 24f),
+                tier = tier,
+                bossType = bossType,
+                wave = waveNum.coerceAtLeast(1)
+            )
+        )
+        spawnShockwave(x, y, 108f, tier.accentColor, life = 0.42f)
+        spawnParticles(x, y, if (reducedEffects) 10 else 18, tier.accentColor, 65f..210f)
+        addPopup(x, y - 24f, "КЕЙС: ${tier.shortTitle.uppercase()}!", tier.accentColor)
+        if (emitNetEvent && bossType != null) {
+            val ev = DiscreteNetEvent(
+                kind = "CASE_DROP",
+                x = x,
+                y = y,
+                arg = tier.ordinal,
+                text = "$cleanId|${bossType.name}|$waveNum"
+            )
+            if (pendingNetEvents.size >= 48) {
+                val dropIdx = pendingNetEvents.indexOfFirst { !isHighPriorityNetEvent(it.kind) }
+                if (dropIdx >= 0) pendingNetEvents.removeAt(dropIdx)
+            }
+            pendingNetEvents.add(ev)
+        }
+        return true
+    }
+
+    internal fun spawnAcidPool(x: Float, y: Float, radius: Float, duration: Float, dps: Float) {
+        if (hazardPools.size >= 16) hazardPools.removeAt(0)
+        val cx = x.coerceIn(18f, WORLD_W - 18f)
+        val cy = y.coerceIn(18f, WORLD_H - 18f)
+        hazardPools.add(
+            HazardPoolEntity(
+                kind = HazardPoolKind.ACID,
+                x = cx,
+                y = cy,
+                radius = radius,
+                life = duration,
+                maxLife = duration,
+                dps = dps
+            )
+        )
+        // Органический всплеск при появлении кислотной лужи (с ограничением частиц)
+        val splashCount = if (reducedEffects) 4 else 8
+        spawnParticles(cx, cy, splashCount, Color(0xFF84CC16), 45f..150f)
     }
 
     private fun maybeDropPickup(x: Float, y: Float) {
@@ -2561,6 +3555,11 @@ class ZombieShooterEngine(
         val ny = if (len > 0.001f) dirY / len else sin(z.angle)
         if (spec.alternatesSide && z.attackCycleId > 0) {
             z.attackSide = if (z.attackSide == 0) 1 else 0
+        }
+        // Если одна рука отстрелена, зомби замахивается строго уцелевшей рукой
+        if (!z.isBoss && spec.isMelee) {
+            if (!z.hasLeftArm && z.hasRightArm) z.attackSide = 1
+            else if (z.hasLeftArm && !z.hasRightArm) z.attackSide = 0
         }
         z.attackCycleId++
         z.attackKind = kind
@@ -2780,7 +3779,12 @@ class ZombieShooterEngine(
     ): Boolean {
         val rawContact = z.bossType?.contactDamage ?: z.kind.contactDamage
         val frenziedMul = if (z.eliteMod == ZombieEliteMod.FRENZIED) 1.35f else 1.0f
-        val dmg = (rawContact * difficulty.damageMul * frenziedMul).roundToInt().coerceAtLeast(1)
+        val limbMul = if (z.isBoss) 1.0f else when (z.lostArmCount) {
+            0 -> 1.0f
+            1 -> 0.85f
+            else -> 0.70f
+        }
+        val dmg = (rawContact * difficulty.damageMul * frenziedMul * limbMul).roundToInt().coerceAtLeast(1)
         val hadShield = victim.shield > 0
         if (!damagePlayer(victim, dmg, events, sourceX = z.x, sourceY = z.y, attackerId = z.id, cause = ZombieDeathCause.MELEE)) return false
 
@@ -2965,6 +3969,10 @@ class ZombieShooterEngine(
             emitSound(ZombieSoundEvent.BOSS_ROAR, events, z.x, z.y)
 
             when (boss) {
+                ZombieBossType.SCAVENGER_BRUTE -> {
+                    // Ранний слабый мини-босс 1-й волны: рычит без призыва миньонов, чтобы любой класс победил кулаками
+                    spawnParticles(z.x, z.y, 12, boss.accentColor, 60f..180f)
+                }
                 ZombieBossType.REGURGITATOR -> {
                     repeat(2) { k ->
                         if (zombies.size < MAX_ACTIVE_ZOMBIES) {
@@ -2999,6 +4007,9 @@ class ZombieShooterEngine(
         val baseAng = atan2(dy, dx)
         val inBossMelee = z.attackPhase != ZombieAttackPhase.IDLE
         when (boss) {
+            ZombieBossType.SCAVENGER_BRUTE -> {
+                // Только читаемый телеграфируемый удар BOSS_BRUTE_SLAM (идеально для старта без вещей)
+            }
             ZombieBossType.REGURGITATOR -> {
                 if (z.bossTelegraphTimer > 0f) {
                     z.bossTelegraphTimer -= dt
@@ -3200,7 +4211,7 @@ class ZombieShooterEngine(
             }
             if (sp.life <= 0f || hitWall) {
                 if (sp.leavesAcidPool) {
-                    hazardPools.add(HazardPoolEntity(HazardPoolKind.ACID, sp.x, sp.y, 44f, 3.0f, 3.0f, 10f * difficulty.damageMul))
+                    spawnAcidPool(sp.x, sp.y, radius = 44f, duration = 3.0f, dps = 10f * difficulty.damageMul)
                 }
                 enemyProjectiles.removeAt(i)
                 continue
@@ -3212,7 +4223,7 @@ class ZombieShooterEngine(
                 if (hypot(p.x - sp.x, p.y - sp.y) <= PLAYER_RADIUS + sp.radius) {
                     if (sp.leavesAcidPool) {
                         p.acidSlowTimer = max(p.acidSlowTimer, 2.2f)
-                        hazardPools.add(HazardPoolEntity(HazardPoolKind.ACID, sp.x, sp.y, 44f, 3.0f, 3.0f, 10f * difficulty.damageMul))
+                        spawnAcidPool(sp.x, sp.y, radius = 44f, duration = 3.0f, dps = 10f * difficulty.damageMul)
                     }
                     damagePlayer(p, sp.damage, events, sourceX = sp.x, sourceY = sp.y, cause = ZombieDeathCause.PROJECTILE)
                     consumed = true
@@ -3240,7 +4251,7 @@ class ZombieShooterEngine(
         val armorResist = p.computeArmorResist(computeTeamMedicAuraBonus())
         var dmg = max(1, (rawDamage * (1f - armorResist)).roundToInt())
 
-        p.invulnTimer = 0.55f
+        p.invulnTimer = difficulty.hitProtectionSec
         p.hurtFlash = 1.0f
         if (p.index == localPlayerIndex) {
             hurtFlash = 1.0f
@@ -3264,14 +4275,14 @@ class ZombieShooterEngine(
                 val heal = max(10, (p.maxHp * (0.15f + p.loadout.skillRank(1) * 0.03f)).roundToInt())
                 p.hp = min(p.maxHp, p.hp + heal)
                 p.stimShotCooldown = 35f
-                addPopup(p.x, p.y - 28f, "СТИМ +$heal HP", Color(0xFFFF8A3D))
+                addPopup(p.x, p.y - 28f, "СТИМ +$heal HP", ZombieClass.ASSAULT.accentColor)
                 emitSound(ZombieSoundEvent.SKILL, events, p.x, p.y)
             }
         }
 
         if (p.hp <= 0) {
             val standingAllies = players.count { it.alive && !it.downed && it !== p }
-            if (p.emergencyReviveAvailable) {
+            if (difficulty == ZombieDifficulty.NORMAL && p.emergencyReviveAvailable) {
                 p.emergencyReviveAvailable = false
                 p.hp = max(1, (p.maxHp * 0.50f).roundToInt())
                 p.shield = min(p.maxShield, p.shield + 35)
@@ -3422,10 +4433,13 @@ class ZombieShooterEngine(
                 continue
             }
             for (p in players) {
-                if (p.alive && !p.downed && hypot(p.x - pool.x, p.y - pool.y) <= pool.radius) {
-                    p.acidSlowTimer = max(p.acidSlowTimer, 0.9f)
-                    if (p.invulnTimer <= 0f && random.nextFloat() < pool.dps * dt * 0.25f) {
-                        damagePlayer(p, 4, events, sourceX = pool.x, sourceY = pool.y, cause = ZombieDeathCause.ACID_HAZARD)
+                if (p.alive && !p.downed && isPointInsideHazardPool(p.x, p.y, pool)) {
+                    p.acidSlowTimer = max(p.acidSlowTimer, 0.85f)
+                    if (p.acidDamageTickTimer <= 0f && p.invulnTimer <= 0f) {
+                        val tickDmg = (pool.dps * 0.45f).roundToInt().coerceAtLeast(3)
+                        if (damagePlayer(p, tickDmg, events, sourceX = pool.x, sourceY = pool.y, cause = ZombieDeathCause.ACID_HAZARD)) {
+                            p.acidDamageTickTimer = 0.45f
+                        }
                     }
                 }
             }
@@ -3456,8 +4470,8 @@ class ZombieShooterEngine(
                         collectedBy.hp = min(collectedBy.maxHp, collectedBy.hp + heal)
                     }
                     ZombiePickupKind.AMMO_CRATE -> {
-                        for (slot in 1..2) {
-                            val w = collectedBy.weaponAt(slot)
+                        for (slot in 0..2) {
+                            val w = collectedBy.weaponAt(slot) ?: continue
                             if (w.reserveMax > 0) {
                                 val addAmt = max(w.effectiveMagSize(collectedBy.loadout.tierOf(w), collectedBy.loadout.weaponLevelOf(w)) * 2, w.reserveMax / 3)
                                 collectedBy.reserveAmmo[slot] = min(w.reserveMax, collectedBy.reserveAmmo[slot] + addAmt)
@@ -3471,11 +4485,11 @@ class ZombieShooterEngine(
                         collectedBy.overdriveTimer = OVERDRIVE_DURATION_SEC
                     }
                     ZombiePickupKind.CREDITS_CACHE -> {
-                        collectedBy.creditsEarned += 45
+                        collectedBy.creditsEarned += 15
                     }
                     ZombiePickupKind.STRONGBOX -> {
-                        collectedBy.creditsEarned += 110
-                        collectedBy.xpEarned += 65
+                        collectedBy.creditsEarned += 30
+                        collectedBy.xpEarned += 35
                     }
                 }
                 addPopup(pk.x, pk.y - 16f, pk.kind.label, pk.kind.color)
@@ -3502,7 +4516,7 @@ class ZombieShooterEngine(
         return best
     }
 
-    internal fun bulletRadiusFor(weapon: ZombieWeaponDef): Float = when (weapon.category) {
+    internal fun bulletRadiusFor(weapon: ZombieWeaponDef?): Float = when (weapon?.category) {
         ZombieWeaponCategory.PLASMA -> 5.8f
         ZombieWeaponCategory.LAUNCHER -> 6.5f
         ZombieWeaponCategory.SNIPER -> 4.6f
@@ -3513,6 +4527,24 @@ class ZombieShooterEngine(
      * Проверка прямой видимости с учётом твёрдых препятствий (`obs.blocksBullets`) и радиуса пули.
      * Не выделяет объектов на куче и соответствует правилам столкновения снарядов в `updateBullets`.
      */
+    fun illuminated(x: Float, y: Float): Boolean {
+        if (!location.blackout) return true
+        // Four emergency beacons illuminate the marked landing area.
+        if (location == ZombieLocation.OUTPOST_7 &&
+            hypot((x - 640f) / 210f, (y - 430f) / 135f) <= 1f) return true
+        for (i in players.indices) {
+            val p = players[i]
+            if (!p.alive || p.downed) continue
+            val dx = x - p.x
+            val dy = y - p.y
+            val distance = hypot(dx, dy)
+            if (distance > 360f) continue
+            if (distance > 86f && dx * cos(p.angle) + dy * sin(p.angle) < distance * 0.8660254f) continue
+            if (hasLineOfSight(p.x, p.y, x, y, 0f)) return true
+        }
+        return false
+    }
+
     fun hasLineOfSight(
         fromX: Float,
         fromY: Float,
@@ -3560,6 +4592,7 @@ class ZombieShooterEngine(
             if (dSq > maxRangeSq) continue
             val scoreSq = if (z.id == preferredTargetId) dSq * 0.7744f else dSq
             if (scoreSq >= bestScoreSq) continue
+            if (!illuminated(z.x, z.y)) continue
             if (!hasLineOfSight(fromX, fromY, z.x, z.y, bulletRadius, z.radius)) continue
             bestScoreSq = scoreSq
             best = z
@@ -3710,11 +4743,29 @@ class ZombieShooterEngine(
 
     // ==================== Визуальные эффекты и события ====================
 
+    private fun isHighPriorityNetEvent(kind: String): Boolean = when (kind) {
+        "CASE_DROP",
+        ZombieSoundEvent.KILL.name,
+        ZombieSoundEvent.EXPLOSION.name,
+        ZombieSoundEvent.DISMEMBER.name,
+        ZombieSoundEvent.REVIVE.name,
+        ZombieSoundEvent.BOSS_ROAR.name,
+        ZombieSoundEvent.SHOT_ROCKET.name,
+        ZombieSoundEvent.WAVE_CLEAR.name -> true
+        else -> false
+    }
+
     private fun emitSound(ev: ZombieSoundEvent, events: MutableList<ZombieSoundEvent>, x: Float, y: Float) {
         events.add(ev)
         if (isCoopMatch && isAuthoritativeHost) {
-            if (pendingNetEvents.size < 32) {
+            if (pendingNetEvents.size < 48) {
                 pendingNetEvents.add(DiscreteNetEvent(ev.name, x, y))
+            } else if (isHighPriorityNetEvent(ev.name)) {
+                val dropIdx = pendingNetEvents.indexOfFirst { !isHighPriorityNetEvent(it.kind) }
+                if (dropIdx >= 0) {
+                    pendingNetEvents.removeAt(dropIdx)
+                    pendingNetEvents.add(DiscreteNetEvent(ev.name, x, y))
+                }
             }
         }
     }
@@ -3742,9 +4793,18 @@ class ZombieShooterEngine(
         shockwaves.add(ShockwaveEntity(x, y, maxRadius, life, life, color))
     }
 
-    private fun addDecal(x: Float, y: Float, radius: Float, color: Color) {
-        if (decals.size >= 60) decals.removeAt(0)
-        decals.add(GroundDecal(x, y, radius, 12f, 12f, color))
+    private fun addDecal(
+        x: Float,
+        y: Float,
+        radius: Float,
+        color: Color,
+        isCrater: Boolean = false,
+        dirAngle: Float = Float.NaN
+    ) {
+        val cap = if (reducedEffects) 42 else 72
+        while (decals.size >= cap) decals.removeAt(0)
+        val life = if (isCrater) 22f else 14f
+        decals.add(GroundDecal(x, y, radius, life, life, color, isCrater = isCrater, dirAngle = dirAngle))
     }
 
     private fun addPopup(x: Float, y: Float, text: String, color: Color, isCrit: Boolean = false) {
@@ -3791,6 +4851,62 @@ class ZombieShooterEngine(
             decals[i].life -= dt
             if (decals[i].life <= 0f) decals.removeAt(i)
         }
+        for (i in gibs.indices.reversed()) {
+            val g = gibs[i]
+            g.life -= dt
+            if (g.life <= 0f) {
+                gibs.removeAt(i)
+                continue
+            }
+            if (!g.settled) {
+                val nx = (g.x + g.vx * dt).coerceIn(8f, WORLD_W - 8f)
+                val ny = (g.y + g.vy * dt).coerceIn(8f, WORLD_H - 8f)
+                var blockedX = false
+                var blockedY = false
+                for (obs in mapLayout.obstacles) {
+                    if (!obs.blocksBullets) continue
+                    if (circleIntersectsRect(nx, g.y, 3.5f, obs)) blockedX = true
+                    if (circleIntersectsRect(g.x, ny, 3.5f, obs)) blockedY = true
+                }
+                if (blockedX) g.vx *= -0.45f else g.x = nx
+                if (blockedY) g.vy *= -0.45f else g.y = ny
+
+                g.vz -= 520f * dt
+                g.height += g.vz * dt
+                g.angle += g.angularVel * dt
+
+                if (g.height <= 0f) {
+                    g.height = 0f
+                    if (abs(g.vz) > 48f) {
+                        g.vz = -g.vz * 0.30f
+                        g.vx *= 0.56f
+                        g.vy *= 0.56f
+                        g.angularVel *= 0.55f
+                        if (g.kind != ZombieGibKind.SHIELD_SHARD) {
+                            addDecal(g.x, g.y, g.radius * 0.72f, g.bloodColor.copy(alpha = 0.85f))
+                        }
+                    } else {
+                        g.vz = 0f
+                        g.vx *= (1f - 9f * dt).coerceAtLeast(0.2f)
+                        g.vy *= (1f - 9f * dt).coerceAtLeast(0.2f)
+                        g.angularVel *= (1f - 9f * dt).coerceAtLeast(0.2f)
+                        if (hypot(g.vx, g.vy) < 12f) {
+                            g.vx = 0f
+                            g.vy = 0f
+                            g.angularVel = 0f
+                            g.settled = true
+                            if (g.kind != ZombieGibKind.SHIELD_SHARD) {
+                                addDecal(g.x, g.y, g.radius * 0.85f, g.bloodColor.copy(alpha = 0.82f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (i in explosions.indices.reversed()) {
+            explosions[i].age += dt
+            if (explosions[i].age >= explosions[i].duration) explosions.removeAt(i)
+        }
         for (i in dashGhosts.indices.reversed()) {
             dashGhosts[i].life -= dt
             if (dashGhosts[i].life <= 0f) dashGhosts.removeAt(i)
@@ -3801,9 +4917,129 @@ class ZombieShooterEngine(
             pop.y -= 32f * dt
             if (pop.life <= 0f) popups.removeAt(i)
         }
+        tickCaseDrops(dt)
+    }
+
+    private fun tickCaseDrops(dt: Float) {
+        for (i in bossCaseDrops.indices.reversed()) {
+            val drop = bossCaseDrops[i]
+            drop.age += dt
+            if (drop.pickupAge < 0f) {
+                val dx = drop.x - localPlayer.x
+                val dy = drop.y - localPlayer.y
+                if (dx * dx + dy * dy > 42f * 42f && drop.age < 2.5f) continue
+                drop.pickupAge = 0f
+                spawnShockwave(localPlayer.x, localPlayer.y, 52f, drop.tier.accentColor, life = 0.32f)
+            }
+            drop.pickupAge += dt
+            if (drop.pickupAge >= 2f) bossCaseDrops.removeAt(i)
+        }
     }
 
     // ==================== Снимки состояния для кооператива (M2) ====================
+
+    internal fun setClientWaveBanner(text: String, duration: Float = 2.4f) {
+        waveBannerText = text
+        waveBannerTimer = duration
+    }
+
+    internal fun tickClientWaveBanner(dt: Float) {
+        if (waveBannerTimer > 0f) {
+            waveBannerTimer = max(0f, waveBannerTimer - dt)
+            if (waveBannerTimer <= 0f) waveBannerText = null
+        }
+    }
+
+    internal fun moveLocalPlayerPredicted(dx: Float, dy: Float) {
+        val p = localPlayer
+        if (abs(dx) < 1e-5f && abs(dy) < 1e-5f) return
+        moveCircleWithObstacles(p.x, p.y, PLAYER_RADIUS, dx, dy) { nx, ny ->
+            p.x = nx
+            p.y = ny
+        }
+    }
+
+    internal fun predictLocalGuestDashStart(): Boolean {
+        if (status != ZombieGameStatus.RUNNING) return false
+        val p = localPlayer
+        if (!p.alive || p.downed) return false
+        if (p.dashTimer > 0f || p.dashCooldownTimer > 0f) return false
+
+        val moveLen = hypot(p.moveInputX, p.moveInputY)
+        if (moveLen > 0.15f) {
+            p.dashDirX = p.moveInputX / moveLen
+            p.dashDirY = p.moveInputY / moveLen
+        } else {
+            val dx = p.aimTargetX - p.x
+            val dy = p.aimTargetY - p.y
+            val angle = if (p.hasAimTarget && hypot(dx, dy) > 4f) atan2(dy, dx) else p.angle
+            p.dashDirX = cos(angle)
+            p.dashDirY = sin(angle)
+        }
+        p.dashTimer = DASH_DURATION_SEC
+        p.dashCooldownTimer = p.computeDashCooldown()
+        screenShake = max(screenShake, 0.16f)
+        spawnParticles(p.x, p.y, 8, p.loadout.selectedClass.accentColor, 60f..170f)
+        return true
+    }
+
+    internal fun stepLocalGuestDash(dt: Float): Boolean {
+        val p = localPlayer
+        if (p.dashTimer <= 0f) return false
+        val dashDt = min(dt, p.dashTimer)
+        p.dashTimer = max(0f, p.dashTimer - dashDt)
+        var distance = DASH_SPEED * dashDt
+        while (distance > 0f) {
+            val stride = min(distance, PLAYER_RADIUS * 0.75f)
+            moveCircleWithObstacles(
+                p.x, p.y, PLAYER_RADIUS, p.dashDirX * stride, p.dashDirY * stride
+            ) { nx, ny ->
+                p.x = nx
+                p.y = ny
+            }
+            distance -= stride
+        }
+        if (dashGhosts.size < 14) {
+            dashGhosts.add(DashGhost(p.x, p.y, p.angle, 0.22f, color = p.loadout.selectedClass.accentColor))
+        }
+        return true
+    }
+
+    /**
+     * Ежекадровое обновление визуального состояния на стороне гостя (60/120 Гц):
+     * монотонные часы рендера/таймера, затухание тряски и вспышек, и плавная камера по dt.
+     */
+    internal fun tickClientPresentation(dt: Float, authoritativeElapsedSec: Float? = null) {
+        if (dt > 0f) {
+            val targetElapsed = authoritativeElapsedSec
+            if (targetElapsed != null && targetElapsed.isFinite()) {
+                val err = targetElapsed - elapsedSec
+                if (abs(err) > 0.45f && targetElapsed > elapsedSec) {
+                    elapsedSec = targetElapsed
+                } else {
+                    val rate = (1f + err * 1.5f).coerceIn(0.92f, 1.08f)
+                    elapsedSec += dt * rate
+                }
+            } else {
+                elapsedSec += dt
+            }
+            screenShake = max(0f, screenShake - dt * 2.5f)
+            hurtFlash = max(0f, hurtFlash - dt * 2.6f)
+            blastFlash = max(0f, blastFlash - dt * 6.8f)
+            tickClientWaveBanner(dt)
+            for (i in dashGhosts.indices.reversed()) {
+                dashGhosts[i].life -= dt
+                if (dashGhosts[i].life <= 0f) dashGhosts.removeAt(i)
+            }
+            tickCaseDrops(dt)
+            for (i in players.indices) {
+                val p = players[i]
+                if (p.apAmmoTimer > 0f) p.apAmmoTimer = max(0f, p.apAmmoTimer - dt)
+                if (p.punchTimer > 0f) p.punchTimer = max(0f, p.punchTimer - dt)
+            }
+            updateCameraForDt(dt)
+        }
+    }
 
     fun applyClientSnapshot(
         waveNum: Int,
@@ -3825,10 +5061,10 @@ class ZombieShooterEngine(
             if (lastStanding != null) lastFallenPlayerIndex = lastStanding.index
         }
         applyState(this)
+        if (waveNum > 1 || (waveNum == 1 && waveBreak > 0f)) grantStarterCase()
         if (enteringGameOver && lastDeathFinaleSnapshot == null) {
             lastDeathFinaleSnapshot = captureDeathFinaleSnapshot()
         }
         status = nextStatus
-        updateCamera(0.45f)
     }
 }

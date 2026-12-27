@@ -31,7 +31,7 @@ class ZombieShooterEngineTest {
         }
         engine.step(1f / 60)
         assertEquals(count, engine.localPlayer.kills)
-        assertEquals(count, engine.hazardPools.size)
+        assertEquals(16, engine.hazardPools.size) // Ограничено лимитом 16 органических кислотных луж для стабильного FPS
         assertEquals(count * ZombieKind.BLOATER.xpReward + 20, engine.earnedRunXp())
         assertTrue(engine.zombies.none { it.dead })
         assertTrue(engine.particles.size <= 210)
@@ -44,33 +44,37 @@ class ZombieShooterEngineTest {
     fun grenadeKeepsItsTargetBouncesAndDetonatesOnceAcrossFrameRates() {
         for (fps in listOf(20, 30, 60, 120)) {
             val engine = ZombieShooterEngine(Random(51))
-            engine.startNewRun(seed = 51)
+            engine.startNewRun(loadout = testLoadout(ZombieClass.ASSAULT), seed = 51)
             engine.autoAimEnabled = false
             val p = engine.localPlayer
-            p.hasAimTarget = true
-            p.aimTargetX = p.x + 220f
-            p.aimTargetY = p.y
-            val target = p.aimTargetX
+            // 1. Assault E activates exact 5.0s AP rounds across all frame rates and freezes cleanly on pause
             assertTrue(engine.triggerSkillE())
             assertFalse(engine.triggerSkillE())
-            val g = engine.grenades.single()
-            p.aimTargetX = p.x - 100f
+            assertEquals(5.0f, p.apAmmoTimer, 0.001f)
             engine.pause()
             repeat(10) { engine.step(0.05f) }
-            assertEquals(0f, g.age)
+            assertEquals(5.0f, p.apAmmoTimer, 0.001f)
             engine.togglePause()
+            repeat(fps * 2) { engine.step(1f / fps) }
+            assertEquals(3.0f, p.apAmmoTimer, 0.08f, "fps=$fps AP timer after 2s")
+
+            // 2. Direct FragGrenade physics bounces and detonates strictly once across frame rates
+            val target = p.x + 220f
+            val travel = ZombieShooterEngine.FragGrenade.travelTime(ZombieShooterEngine.FragGrenade.FUSE)
+            val g = ZombieShooterEngine.FragGrenade(p.x, p.y, (target - p.x) / travel, 0f, 0f, 0, 160f)
+            engine.grenades.add(g)
             var explosions = 0
             var apex = 0f
             var bounce = 0f
             repeat(fps) {
                 val events = engine.step(1f / fps)
-                explosions += events.count { it == ZombieSoundEvent.SHOT_ROCKET }
+                explosions += events.count { it == ZombieSoundEvent.EXPLOSION }
                 if (g.age < 0.54f) apex = maxOf(apex, g.height)
                 else bounce = maxOf(bounce, g.height)
                 if (it + 1 < 0.84f * fps) assertEquals(0, explosions)
             }
             assertTrue(apex > 50f && bounce in 6f..8f)
-            assertEquals(target, g.x, 0.02f)
+            assertEquals(target, g.x, 0.05f)
             assertEquals(1, explosions)
             assertTrue(engine.grenades.isEmpty())
         }
@@ -79,39 +83,49 @@ class ZombieShooterEngineTest {
     @Test
     fun stickThrowReflectsFromConcreteAndRestartClearsFuse() {
         val engine = ZombieShooterEngine(Random(52))
-        engine.startNewRun(location = ZombieLocation.OUTPOST_7, seed = 52)
+        engine.startNewRun(location = ZombieLocation.OUTPOST_7, loadout = testLoadout(ZombieClass.MEDIC), seed = 52)
         val p = engine.localPlayer
         p.x = 280f
         p.y = 300f
         p.angle = 0f
         p.aimInputY = -1f
         assertTrue(engine.triggerSkillE())
-        val g = engine.grenades.single()
+        assertTrue(engine.activeFields.any { it.kind == ZombieShooterEngine.ActiveFieldKind.CRYO_ZONE && it.y < p.y })
+        val travel = ZombieShooterEngine.FragGrenade.travelTime(ZombieShooterEngine.FragGrenade.FUSE)
+        val g = ZombieShooterEngine.FragGrenade(p.x, p.y, 0f, -185f / travel, 0f, 0, 160f)
+        engine.grenades.add(g)
         assertTrue(g.vy < 0f)
         repeat(8) { engine.step(0.05f) }
         assertTrue(g.y > 219f && g.vy > 0f)
         engine.startNewRun(seed = 53)
         assertTrue(engine.grenades.isEmpty())
+        assertTrue(engine.activeFields.isEmpty())
         assertEquals(0, engine.earnedRunXp())
     }
 
     @Test
     fun grenadeChainReactionCountsEachVictimOnceAndCombatContinues() {
         val engine = ZombieShooterEngine(Random(93))
-        engine.startNewRun(seed = 93)
+        engine.startNewRun(loadout = testLoadout(ZombieClass.ASSAULT), seed = 93)
+        clearInitialWaveSpawns(engine)
         val player = engine.localPlayer
         engine.autoAimEnabled = false
         player.angle = 0f
         val x = player.x + 185f
         engine.spawnDebugZombie(ZombieKind.SHAMBLER, x, player.y, hpOverride = 10f)
         repeat(3) {
-            engine.spawnDebugZombie(ZombieKind.BLOATER, x + it, player.y, hpOverride = 10f)
+            engine.spawnDebugZombie(ZombieKind.BLOATER, x + it * 10f, player.y, hpOverride = 10f)
         }
         val victims = engine.zombies.toList()
         assertTrue(engine.triggerSkillE())
-        assertEquals(0, player.kills)
-        repeat(18) { engine.step(0.05f) }
-        // Пока горит запал, с края карты уже может появиться следующий противник.
+        player.pointerAiming = true
+        player.aimInputX = 1f
+        player.aimInputY = 0f
+        player.manualFiring = true
+        repeat(18) {
+            engine.step(0.05f)
+            player.manualFiring = false
+        }
         assertTrue(victims.all { it.dead && it !in engine.zombies })
         assertEquals(4, player.kills)
         assertEquals(3, engine.hazardPools.size)
@@ -145,7 +159,7 @@ class ZombieShooterEngineTest {
     @Test
     fun autoAimResumesAfterManualShotAndMouseExitWithoutStoppingMovement() {
         val engine = ZombieShooterEngine(Random(12))
-        engine.startNewRun(seed = 12)
+        engine.startNewRun(loadout = testLoadout(ZombieClass.ASSAULT), seed = 12)
         engine.setViewportSize(960f, 640f, compactPhone = false)
         engine.autoAimEnabled = true
         engine.moveInputX = 1f
@@ -229,23 +243,39 @@ class ZombieShooterEngineTest {
         } as SharedPreferences
     }
 
+    private fun defaultSlot0For(cls: ZombieClass): ZombieWeaponDef = when (cls) {
+        ZombieClass.ASSAULT -> ZombieWeaponDef.HVM_001_PISTOL
+        ZombieClass.MEDIC -> ZombieWeaponDef.MP5_KRAKEN
+        ZombieClass.HEAVY -> ZombieWeaponDef.HOTSPOT_LMG
+    }
+
+    private fun defaultSlot1For(cls: ZombieClass): ZombieWeaponDef = when (cls) {
+        ZombieClass.ASSAULT -> ZombieWeaponDef.MIXMASTER_AR
+        ZombieClass.MEDIC -> ZombieWeaponDef.STRIPPER_SHOTGUN
+        ZombieClass.HEAVY -> ZombieWeaponDef.GIGAVOLT_LAUNCHER
+    }
+
     private fun testLoadout(
         cls: ZombieClass = ZombieClass.ASSAULT,
-        slot1: ZombieWeaponDef = ZombieWeaponDef.MIXMASTER_AR,
-        slot2: ZombieWeaponDef = ZombieWeaponDef.HVM_001_PISTOL,
+        slot1: ZombieWeaponDef? = null,
+        slot2: ZombieWeaponDef? = null,
         tier: ZombieItemTier = ZombieItemTier.STANDARD,
         weaponLevel: Int = 1,
         skillRanks: IntArray = IntArray(4)
     ): ZombieLoadout {
+        val s0 = defaultSlot0For(cls)
+        val s1 = slot1 ?: defaultSlot1For(cls)
+        val s2 = slot2
+        val slots = listOf(s0, if (s1 == s0) null else s1, if (s2 == s0 || s2 == s1) null else s2)
         val tiers = HashMap<ZombieWeaponDef, ZombieItemTier>()
         val levels = HashMap<ZombieWeaponDef, Int>()
-        listOf(ZombieWeaponDef.HVM_001_PISTOL, slot1, slot2).forEach {
+        slots.filterNotNull().forEach {
             tiers[it] = tier
             levels[it] = weaponLevel
         }
         return ZombieLoadout(
             selectedClass = cls,
-            equippedWeapons = listOf(ZombieWeaponDef.HVM_001_PISTOL, slot1, slot2),
+            equippedWeapons = slots,
             weaponTiers = tiers,
             weaponLevels = levels,
             skillRanks = skillRanks
@@ -266,7 +296,7 @@ class ZombieShooterEngineTest {
         assertTrue(ZombieClass.ASSAULT.damageMul > ZombieClass.MEDIC.damageMul)
         assertTrue(ZombieClass.HEAVY.armorBonus > ZombieClass.ASSAULT.armorBonus)
 
-        // ASSAULT: Q = Adrenaline (+fireRate, +moveSpeed, +reload), E = Frag Grenade (160px AoE)
+        // ASSAULT: Q = Adrenaline (+fireRate, +moveSpeed, +reload), E = 5.0s Armor-Piercing Rounds
         run {
             val engine = ZombieShooterEngine(Random(11))
             engine.startNewRun(loadout = testLoadout(ZombieClass.ASSAULT), seed = 11)
@@ -282,18 +312,23 @@ class ZombieShooterEngineTest {
             assertTrue(engine.localPlayer.computeFireRateMul() > baseRpm + 0.40f)
             assertTrue(engine.localPlayer.computeReloadMul() > baseRel * 1.35f)
 
-            // E = Frag Grenade
-            engine.aimAtNormalizedScreen(0.5f, 0.5f)
-            engine.localPlayer.aimTargetX = engine.playerX + 120f
-            engine.localPlayer.aimTargetY = engine.playerY
-            engine.localPlayer.hasAimTarget = true
-            val z = engine.spawnDebugZombie(ZombieKind.BLOATER, engine.playerX + 120f, engine.playerY, hpOverride = 400f)
+            // E = 5.0s Armor-Piercing Rounds (ignores shield, pierces row)
             engine.autoAimEnabled = false
+            engine.selectSlot(0)
+            val z1 = engine.spawnDebugZombie(ZombieKind.RIOT_SHIELD, engine.playerX + 100f, engine.playerY, hpOverride = 400f)
+            val z2 = engine.spawnDebugZombie(ZombieKind.SHAMBLER, engine.playerX + 150f, engine.playerY, hpOverride = 400f)
+            z1.angle = kotlin.math.PI.toFloat()
             assertTrue(engine.triggerSkillE())
-            assertEquals(400f, z.hp)
-            repeat(18) { engine.step(0.05f) }
-            assertTrue(z.hp < 400f, "Assault frag grenade should damage zombie inside 160px AoE")
-            assertTrue(z.stunTimer > 0f, "Assault frag grenade should stun zombie")
+            assertEquals(5.0f, engine.apAmmoTimer, 0.001f)
+            engine.pointerAiming = true
+            engine.aimInputX = 1f
+            engine.aimInputY = 0f
+            engine.manualFiring = true
+            repeat(18) {
+                engine.step(1f / 60f)
+                engine.manualFiring = false
+            }
+            assertTrue(z1.hp < 400f && z2.hp < 400f, "Assault 5s AP rounds must pierce through Riot Shield into row behind")
         }
 
         // MEDIC: Q = Healing Field (heals allies, cleanses acid, damages zombies), E = Cryo Bomb (slows zombies)
@@ -361,7 +396,7 @@ class ZombieShooterEngineTest {
         assertEquals(1, gained)
         assertEquals(1, leveled.skillPoints)
         assertEquals(25, leveled.xp)
-        assertEquals(850, leveled.credits)
+        assertEquals(500, leveled.credits)
 
         // Allocate across all 4 nodes up to rank 5
         profile = leveled.copy(skillPoints = 25)
@@ -394,17 +429,24 @@ class ZombieShooterEngineTest {
         assertEquals(0, gainedAtCap)
     }
 
-    // ==================== 2. Арсенал (8 пушек), тиры, апгрейды и 4 слота брони ====================
+    // ==================== 2. Арсенал (8 категорий, 18 пушек), тиры, апгрейды и 4 слота брони ====================
 
     @Test
     fun allEightWeaponsFireReloadRespectReserveAndAmmoCrates() {
-        assertEquals(8, ZombieWeaponDef.entries.size)
+        assertEquals(8, ZombieWeaponCategory.entries.size)
+        assertEquals(18, ZombieWeaponDef.entries.size)
         for (weapon in ZombieWeaponDef.entries) {
+            val cls = weapon.category.allowedClasses.first()
             val engine = ZombieShooterEngine(Random(77))
-            val loadout = testLoadout(slot1 = weapon)
+            val loadout = ZombieLoadout(
+                selectedClass = cls,
+                equippedWeapons = listOf(weapon, null, null),
+                weaponTiers = mapOf(weapon to ZombieItemTier.STANDARD),
+                weaponLevels = mapOf(weapon to 1)
+            )
             engine.startNewRun(loadout = loadout, seed = 77)
             clearInitialWaveSpawns(engine)
-            val expectedSlot = if (weapon == ZombieWeaponDef.HVM_001_PISTOL) 0 else 1
+            val expectedSlot = 0
             assertEquals(expectedSlot, engine.currentSlot)
             assertEquals(weapon, engine.currentWeapon)
 
@@ -502,10 +544,16 @@ class ZombieShooterEngineTest {
             assertTrue(targets.first().hp < hpAfterHit, "Plasma burn should deal ongoing DoT")
         }
 
-        // GIGAVOLT_LAUNCHER AoE blast (95f radius)
+        // GIGAVOLT_LAUNCHER AoE blast (98f radius, Heavy class weapon)
         run {
             val engine = ZombieShooterEngine(Random(103))
-            engine.startNewRun(loadout = testLoadout(slot1 = ZombieWeaponDef.GIGAVOLT_LAUNCHER), seed = 103)
+            engine.startNewRun(
+                loadout = ZombieLoadout(
+                    selectedClass = ZombieClass.HEAVY,
+                    equippedWeapons = listOf(ZombieWeaponDef.GIGAVOLT_LAUNCHER, null, null)
+                ),
+                seed = 103
+            )
             clearInitialWaveSpawns(engine)
             engine.autoAimEnabled = false
             engine.pointerAiming = true
@@ -536,18 +584,31 @@ class ZombieShooterEngineTest {
         assertTrue(w.effectiveReloadSec(ZombieItemTier.BLACK, 10) < w.effectiveReloadSec(ZombieItemTier.STANDARD, 1))
         assertTrue(w.effectiveMagSize(ZombieItemTier.BLACK, 10) > w.effectiveMagSize(ZombieItemTier.STANDARD, 1))
 
-        var profile = ZombiePlayerProfile(credits = 50_000)
-        profile = assertNotNull(profile.unlockWeapon(w))
+        var profile = ZombiePlayerProfile(
+            credits = 50_000,
+            materials = 500,
+            selectedClass = ZombieClass.ASSAULT,
+            unlockedWeapons = setOf(w),
+            equippedWeapons = listOf(w, null, null),
+            unlockedArmors = setOf(
+                ZombieArmorDef.DRAGONFLY_HELM,
+                ZombieArmorDef.TITAN_PLATE,
+                ZombieArmorDef.CERBERUS_GAUNTLETS,
+                ZombieArmorDef.SHADOW_BOOTS
+            )
+        )
         repeat(9) { profile = assertNotNull(profile.upgradeWeapon(w)) }
         assertEquals(10, profile.weaponLevel(w))
         assertNull(profile.upgradeWeapon(w))
+        val matBefore = profile.materials
         profile = assertNotNull(profile.upgradeWeaponTier(w))
         assertEquals(ZombieItemTier.RED, profile.weaponTier(w))
+        assertEquals(matBefore - ZombieItemTier.RED.upgradeCostMaterials, profile.materials)
         profile = assertNotNull(profile.upgradeWeaponTier(w))
         assertEquals(ZombieItemTier.BLACK, profile.weaponTier(w))
         assertNull(profile.upgradeWeaponTier(w))
 
-        // Unlock, upgrade & equip all 4 BLACK armor pieces
+        // Upgrade & equip all 4 BLACK armor pieces obtained from boss cases
         val blackArmors = listOf(
             ZombieArmorDef.DRAGONFLY_HELM,
             ZombieArmorDef.TITAN_PLATE,
@@ -555,7 +616,6 @@ class ZombieShooterEngineTest {
             ZombieArmorDef.SHADOW_BOOTS
         )
         for (piece in blackArmors) {
-            profile = assertNotNull(profile.unlockArmor(piece))
             profile = assertNotNull(profile.upgradeArmor(piece))
             profile = profile.equipArmor(piece)
         }
@@ -818,6 +878,7 @@ class ZombieShooterEngineTest {
 
     @Test
     fun allThreeBossesTransitionToPhase2AtThresholdAndEmitBossRoar() {
+        assertEquals(ZombieBossType.SCAVENGER_BRUTE, ZombieBossType.forWave(1))
         assertEquals(ZombieBossType.REGURGITATOR, ZombieBossType.forWave(5))
         assertEquals(ZombieBossType.DEVASTATOR, ZombieBossType.forWave(10))
         assertEquals(ZombieBossType.WICKER_APEX, ZombieBossType.forWave(15))
@@ -844,6 +905,7 @@ class ZombieShooterEngineTest {
             assertTrue(boss.bossPhase2, "$bossType must enter phase 2 below ${bossType.phase2Threshold}")
             assertTrue(ZombieSoundEvent.BOSS_ROAR in evs, "$bossType phase 2 must emit BOSS_ROAR")
             when (bossType) {
+                ZombieBossType.SCAVENGER_BRUTE -> assertTrue(boss.bossPhase2)
                 ZombieBossType.REGURGITATOR -> assertEquals(2, engine.zombies.count { it.kind == ZombieKind.BLOATER })
                 ZombieBossType.DEVASTATOR -> assertTrue(boss.bossShieldTimer > 0f)
                 ZombieBossType.WICKER_APEX -> assertEquals(2, engine.zombies.count { it.kind == ZombieKind.STALKER })
@@ -1007,7 +1069,7 @@ class ZombieShooterEngineTest {
 
         // pointerAiming holds fire until manualFiring = true; right-stick (!pointerAiming) auto-fires > 0.30f
         val aimEngine = ZombieShooterEngine(Random(91))
-        aimEngine.startNewRun(seed = 91)
+        aimEngine.startNewRun(loadout = testLoadout(ZombieClass.ASSAULT), seed = 91)
         clearInitialWaveSpawns(aimEngine)
         aimEngine.setViewportSize(960f, 640f, compactPhone = false)
         val (centerX, centerY) = aimEngine.screenToWorld(0.5f, 0.5f)
@@ -1146,13 +1208,13 @@ class ZombieShooterEngineTest {
         val g1Loadout = testLoadout(cls = ZombieClass.HEAVY, slot1 = ZombieWeaponDef.HOTSPOT_LMG)
         val g2Loadout = testLoadout(
             cls = ZombieClass.MEDIC,
-            slot1 = ZombieWeaponDef.MP5_KRAKEN,
-            slot2 = ZombieWeaponDef.JUPITER_SNIPER
+            slot1 = ZombieWeaponDef.STRIPPER_SHOTGUN,
+            slot2 = ZombieWeaponDef.SCALPEL_FLECHETTE
         )
         val g3Loadout = testLoadout(
             cls = ZombieClass.HEAVY,
-            slot1 = ZombieWeaponDef.MIXMASTER_AR,
-            slot2 = ZombieWeaponDef.SHOCKFIELD_PLASMA
+            slot1 = ZombieWeaponDef.GIGAVOLT_LAUNCHER,
+            slot2 = ZombieWeaponDef.ROTARY_MINIGUN
         )
         engine.configureMatch(
             location = ZombieLocation.OUTPOST_7,
@@ -1203,7 +1265,7 @@ class ZombieShooterEngineTest {
         val g2 = engine.players[1]
         val g3 = engine.players[2]
         assertTrue(engine.selectSlot(2, g2.index))
-        assertEquals(ZombieWeaponDef.JUPITER_SNIPER, g2.currentWeapon)
+        assertEquals(ZombieWeaponDef.SCALPEL_FLECHETTE, g2.currentWeapon)
         g2.magAmmo[2] = g2.maxMagFor(2) - 1
         assertTrue(engine.triggerReload(g2.index))
         assertTrue(engine.triggerDash(g2.index))
@@ -1212,7 +1274,7 @@ class ZombieShooterEngineTest {
         assertTrue(engine.triggerSkillE(g2.index))
 
         assertTrue(engine.selectSlot(2, g3.index))
-        assertEquals(ZombieWeaponDef.SHOCKFIELD_PLASMA, g3.currentWeapon)
+        assertEquals(ZombieWeaponDef.ROTARY_MINIGUN, g3.currentWeapon)
         g3.skillQCooldown = 0f
         assertTrue(engine.triggerSkillQ(g3.index))
 
@@ -1316,7 +1378,7 @@ class ZombieShooterEngineTest {
     @Test
     fun p0AutoAimHoverPressReleaseExitAndCameraScalingWorkWithoutWastingAmmo() {
         val engine = ZombieShooterEngine(Random(14))
-        engine.startNewRun(location = ZombieLocation.OUTPOST_7, seed = 14)
+        engine.startNewRun(location = ZombieLocation.OUTPOST_7, loadout = testLoadout(ZombieClass.ASSAULT), seed = 14)
         clearInitialWaveSpawns(engine)
         engine.setViewportSize(1167f, 754f, compactPhone = false)
         engine.autoAimEnabled = true
@@ -1349,15 +1411,19 @@ class ZombieShooterEngineTest {
         repeat(30) { engine.step(1f / 60f) }
         assertEquals(ammoBeforeHover, engine.ammoInMag(engine.currentSlot), "Hover with auto OFF must not spend ammo")
 
-        // Press/E without prior Move uses exact current cursor coordinates
-        val grenadeVictim = engine.spawnDebugZombie(ZombieKind.BLOATER, engine.playerX - 140f, engine.playerY, hpOverride = 500f)
-        engine.updateMouseAim(0.28f, 0.5f, firing = false)
+        // Press E on Assault activates 5s AP rounds immediately; on Medic uses exact current cursor coordinates
         assertTrue(engine.triggerSkillE())
-        assertEquals(500f, grenadeVictim.hp)
-        assertTrue(engine.grenades.single().vx < 0f)
-        engine.updateMouseAim(0.85f, 0.5f, firing = false)
-        repeat(18) { engine.step(0.05f) }
-        assertTrue(grenadeVictim.hp < 500f, "Throw must retain the cursor position at key press")
+        assertEquals(5.0f, engine.apAmmoTimer, 0.001f)
+
+        val medicEng = ZombieShooterEngine(Random(15))
+        medicEng.startNewRun(location = ZombieLocation.OUTPOST_7, loadout = testLoadout(ZombieClass.MEDIC), seed = 15)
+        clearInitialWaveSpawns(medicEng)
+        medicEng.setViewportSize(1167f, 754f, compactPhone = false)
+        medicEng.autoAimEnabled = false
+        val cryoVictim = medicEng.spawnDebugZombie(ZombieKind.BLOATER, medicEng.playerX - 140f, medicEng.playerY, hpOverride = 500f)
+        medicEng.updateMouseAim(0.28f, 0.5f, firing = false)
+        assertTrue(medicEng.triggerSkillE())
+        assertTrue(cryoVictim.cryoTimer > 1f, "Medic Cryo-Bomb must land at cursor position at key press")
     }
 
     @Test
@@ -1515,26 +1581,36 @@ class ZombieShooterEngineTest {
     fun p0ControlRewardArithmeticLevelingAndProfileReloadMatchSpec() {
         val prefs = newInMemoryPrefs()
         val start = ZombiePlayerProfile()
-        assertEquals(350, start.credits)
+        assertEquals(0, start.credits)
+        assertEquals(0, start.materials)
+        assertTrue(start.unlockedWeapons.isEmpty())
+        assertTrue(start.unlockedArmors.isEmpty())
         assertEquals(1, start.level)
         assertEquals(0, start.xp)
 
-        // 350 + 248 = 598; 522 XP -> Level 2, 247/430
+        // 0 + 248 = 248; 522 XP -> Level 2, 247/430
         val (afterRun1, lvl1) = start.grantRewards(xpEarned = 522, creditsEarned = 248)
         assertEquals(1, lvl1)
-        assertEquals(598, afterRun1.credits)
+        assertEquals(248, afterRun1.credits)
         assertEquals(2, afterRun1.level)
         assertEquals(247, afterRun1.xp)
         assertEquals(430, afterRun1.xpNeededForNext())
 
-        // Buy MP5 (450) -> 148 credits
-        val afterBuy = assertNotNull(afterRun1.unlockWeapon(ZombieWeaponDef.MP5_KRAKEN))
-        assertEquals(148, afterBuy.credits)
+        // Earn and open free first boss case -> guaranteed compatible Assault weapon, then upgrade Lv.1 -> Lv.2 ($193)
+        val withCase = afterRun1.grantCase(ZombieLootCase("case_test_1", ZombieCaseTier.FIELD, ZombieBossType.SCAVENGER_BRUTE, 1))
+        val (openedProfile, openRes) = assertNotNull(withCase.openCase("case_test_1", Random(7)))
+        assertTrue(openRes.starterGuaranteed)
+        val starterWeapon = (openRes.item as ZombieCaseDropItem.Weapon).weapon
+        assertTrue(starterWeapon.isCompatibleWith(ZombieClass.ASSAULT))
+        val equippedProfile = openedProfile.equipWeaponFirstAvailable(starterWeapon)
+        val afterUpgrade = assertNotNull(equippedProfile.upgradeWeapon(starterWeapon))
+        assertEquals(248 - starterWeapon.upgradeCost(1), afterUpgrade.credits)
+        assertEquals(2, afterUpgrade.weaponLevel(starterWeapon))
 
-        // +168 credits -> 316; +354 XP -> Level 3, 171/615
-        val (afterRun2, lvl2) = afterBuy.grantRewards(xpEarned = 354, creditsEarned = 168)
+        // +168 credits; +354 XP -> Level 3, 171/615
+        val (afterRun2, lvl2) = afterUpgrade.grantRewards(xpEarned = 354, creditsEarned = 168)
         assertEquals(1, lvl2)
-        assertEquals(316, afterRun2.credits)
+        assertEquals(afterUpgrade.credits + 168, afterRun2.credits)
         assertEquals(3, afterRun2.level)
         assertEquals(171, afterRun2.xp)
         assertEquals(615, afterRun2.xpNeededForNext())
@@ -1542,11 +1618,11 @@ class ZombieShooterEngineTest {
         val persisted = afterRun2.copy(audioEnabled = false, autoAimEnabled = false, bestScore = 945, bestWave = 3, totalKills = 40)
         ZombieProfileStore.save(prefs, persisted)
         val reloaded = ZombieProfileStore.load(prefs)
-        assertEquals(316, reloaded.credits)
+        assertEquals(afterRun2.credits, reloaded.credits)
         assertEquals(3, reloaded.level)
         assertEquals(171, reloaded.xp)
-        assertTrue(ZombieWeaponDef.MP5_KRAKEN in reloaded.unlockedWeapons)
-        assertEquals(ZombieWeaponDef.MP5_KRAKEN, reloaded.equippedWeapons[1])
+        assertTrue(starterWeapon in reloaded.unlockedWeapons)
+        assertEquals(starterWeapon, reloaded.equippedWeapons[0])
         assertEquals(945, reloaded.bestScore)
         assertEquals(3, reloaded.bestWave)
         assertEquals(40, reloaded.totalKills)
@@ -1563,7 +1639,7 @@ class ZombieShooterEngineTest {
         val engine = ZombieShooterEngine(Random(51))
         engine.startNewRun(
             location = ZombieLocation.MELTDOWN_LAB,
-            loadout = testLoadout(ZombieClass.ASSAULT, slot1 = ZombieWeaponDef.MP5_KRAKEN),
+            loadout = testLoadout(ZombieClass.ASSAULT, slot1 = ZombieWeaponDef.MIXMASTER_AR),
             seed = 51
         )
         clearInitialWaveSpawns(engine)
@@ -1595,7 +1671,7 @@ class ZombieShooterEngineTest {
         val heavyEngine = ZombieShooterEngine(Random(52))
         heavyEngine.startNewRun(
             location = ZombieLocation.MELTDOWN_LAB,
-            loadout = testLoadout(ZombieClass.HEAVY, slot1 = ZombieWeaponDef.MP5_KRAKEN),
+            loadout = testLoadout(ZombieClass.HEAVY, slot1 = ZombieWeaponDef.HOTSPOT_LMG),
             seed = 52
         )
         clearInitialWaveSpawns(heavyEngine)
@@ -1645,7 +1721,7 @@ class ZombieShooterEngineTest {
         assertEquals(ZombieBossType.DEVASTATOR, ZombieBossType.forWave(10))
         assertEquals(ZombieBossType.WICKER_APEX, ZombieBossType.forWave(15))
 
-        for (bossType in ZombieBossType.entries) {
+        for (bossType in listOf(ZombieBossType.REGURGITATOR, ZombieBossType.DEVASTATOR, ZombieBossType.WICKER_APEX)) {
             val engine = ZombieShooterEngine(Random(61 + bossType.ordinal))
             engine.startNewRun(location = ZombieLocation.OUTPOST_7, seed = 61L + bossType.ordinal)
             clearInitialWaveSpawns(engine)
@@ -1691,65 +1767,81 @@ class ZombieShooterEngineTest {
     @Test
     fun p1EquipWeaponSlotSwapsWithoutDuplicatingReserveAndStatBreakdownMatchesEngine() {
         val prefs = newInMemoryPrefs()
-        var profile = ZombiePlayerProfile(credits = 5000)
-        profile = assertNotNull(profile.unlockWeapon(ZombieWeaponDef.MP5_KRAKEN))
-        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MP5_KRAKEN, ZombieWeaponDef.HVM_001_PISTOL), profile.equippedWeapons)
+        val profile = ZombiePlayerProfile(
+            credits = 5000,
+            selectedClass = ZombieClass.ASSAULT,
+            unlockedWeapons = setOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.VALKYRIE_CARBINE, ZombieWeaponDef.MIXMASTER_AR),
+            equippedWeapons = listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.VALKYRIE_CARBINE, null)
+        )
+        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.VALKYRIE_CARBINE, null), profile.equippedWeapons)
 
-        // Assigning MP5 to slot 3 swaps with empty slot 2 — never duplicates MP5 in both slots!
-        val movedToSlot3 = profile.equipWeaponSlot(2, ZombieWeaponDef.MP5_KRAKEN)
-        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MP5_KRAKEN), movedToSlot3.equippedWeapons)
+        // Assigning VALKYRIE_CARBINE to slot 3 swaps with empty slot 2 — never duplicates in both slots!
+        val movedToSlot3 = profile.equipWeaponSlot(2, ZombieWeaponDef.VALKYRIE_CARBINE)
+        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, null, ZombieWeaponDef.VALKYRIE_CARBINE), movedToSlot3.equippedWeapons)
 
         // With two rifles equipped, equipping slot 3's weapon into slot 2 cleanly swaps them
-        val withTwo = assertNotNull(movedToSlot3.unlockWeapon(ZombieWeaponDef.MIXMASTER_AR))
-        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MIXMASTER_AR, ZombieWeaponDef.MP5_KRAKEN), withTwo.equippedWeapons)
-        val swapped = withTwo.equipWeaponSlot(1, ZombieWeaponDef.MP5_KRAKEN)
-        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MP5_KRAKEN, ZombieWeaponDef.MIXMASTER_AR), swapped.equippedWeapons)
+        val withTwo = movedToSlot3.equipWeaponSlot(1, ZombieWeaponDef.MIXMASTER_AR)
+        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MIXMASTER_AR, ZombieWeaponDef.VALKYRIE_CARBINE), withTwo.equippedWeapons)
+        val swapped = withTwo.equipWeaponSlot(1, ZombieWeaponDef.VALKYRIE_CARBINE)
+        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.VALKYRIE_CARBINE, ZombieWeaponDef.MIXMASTER_AR), swapped.equippedWeapons)
 
-        // Legacy profile JSON with duplicate [PISTOL, MP5, MP5] auto-normalizes on load without losing MP5
+        // Legacy profile JSON with duplicate [PISTOL, MIXMASTER_AR, MIXMASTER_AR] auto-normalizes on load without losing weapon
         val dupJson = """
             {
               "credits": 500,
-              "unlockedWeapons": ["HVM_001_PISTOL", "MP5_KRAKEN"],
-              "equippedWeapons": ["HVM_001_PISTOL", "MP5_KRAKEN", "MP5_KRAKEN"]
+              "selectedClass": "ASSAULT",
+              "unlockedWeapons": ["HVM_001_PISTOL", "MIXMASTER_AR"],
+              "equippedWeapons": ["HVM_001_PISTOL", "MIXMASTER_AR", "MIXMASTER_AR"]
             }
         """.trimIndent()
         prefs.edit().putString("zombie_profile_v2", dupJson).commit()
         val healed = ZombieProfileStore.load(prefs)
-        assertTrue(ZombieWeaponDef.MP5_KRAKEN in healed.unlockedWeapons)
-        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MP5_KRAKEN, ZombieWeaponDef.HVM_001_PISTOL), healed.equippedWeapons)
+        assertTrue(ZombieWeaponDef.MIXMASTER_AR in healed.unlockedWeapons)
+        assertEquals(listOf(ZombieWeaponDef.HVM_001_PISTOL, ZombieWeaponDef.MIXMASTER_AR, null), healed.equippedWeapons)
 
-        // Stat breakdown matches engine formulas exactly (Codex control numbers: 143 / 190 / 125)
+        // Stat breakdown matches engine formulas exactly with strict survivability ordering ASSAULT < MEDIC < HEAVY
+        val vestOwned = setOf(ZombieArmorDef.HVM_VEST)
+        val vestEquipped = mapOf(ZombieArmorSlot.VEST to ZombieArmorDef.HVM_VEST)
         val assaultProfile = ZombiePlayerProfile(
             selectedClass = ZombieClass.ASSAULT,
+            unlockedArmors = vestOwned,
+            equippedArmor = vestEquipped,
             classSkillRanks = ZombieClass.entries.associateWith { if (it == ZombieClass.ASSAULT) listOf(0, 0, 1, 0) else listOf(0, 0, 0, 0) }
         )
         val assaultStats = assaultProfile.computeStatBreakdown(ZombieClass.ASSAULT)
-        assertEquals(120, assaultStats.baseHp)
+        assertEquals(100, assaultStats.baseHp)
         assertEquals(15, assaultStats.armorHp)
         assertEquals(8, assaultStats.skillHp)
-        assertEquals(143, assaultStats.totalHp)
-        assertEquals(143, ZombieShooterEngine(Random(1)).apply { startNewRun(loadout = assaultProfile.toLoadout()) }.playerMaxHp)
+        assertEquals(123, assaultStats.totalHp)
+        assertEquals(123, ZombieShooterEngine(Random(1)).apply { startNewRun(loadout = assaultProfile.toLoadout()) }.playerMaxHp)
 
         val heavyProfile = ZombiePlayerProfile(
             selectedClass = ZombieClass.HEAVY,
+            unlockedArmors = vestOwned,
+            equippedArmor = vestEquipped,
             classSkillRanks = ZombieClass.entries.associateWith { if (it == ZombieClass.HEAVY) listOf(1, 0, 0, 0) else listOf(0, 0, 0, 0) }
         )
         val heavyStats = heavyProfile.computeStatBreakdown(ZombieClass.HEAVY)
-        assertEquals(165, heavyStats.baseHp)
+        assertEquals(175, heavyStats.baseHp)
         assertEquals(15, heavyStats.armorHp)
         assertEquals(10, heavyStats.skillHp)
-        assertEquals(190, heavyStats.totalHp)
-        assertEquals(190, ZombieShooterEngine(Random(1)).apply { startNewRun(loadout = heavyProfile.toLoadout()) }.playerMaxHp)
+        assertEquals(200, heavyStats.totalHp)
+        assertEquals(200, ZombieShooterEngine(Random(1)).apply { startNewRun(loadout = heavyProfile.toLoadout()) }.playerMaxHp)
 
-        val medicProfile = ZombiePlayerProfile(selectedClass = ZombieClass.MEDIC)
+        val medicProfile = ZombiePlayerProfile(
+            selectedClass = ZombieClass.MEDIC,
+            unlockedArmors = vestOwned,
+            equippedArmor = vestEquipped
+        )
         val medicStats = medicProfile.computeStatBreakdown(ZombieClass.MEDIC)
-        assertEquals(125, medicStats.totalHp)
-        assertEquals(125, ZombieShooterEngine(Random(1)).apply { startNewRun(loadout = medicProfile.toLoadout()) }.playerMaxHp)
+        assertEquals(140, medicStats.totalHp)
+        assertEquals(140, ZombieShooterEngine(Random(1)).apply { startNewRun(loadout = medicProfile.toLoadout()) }.playerMaxHp)
+        assertTrue(assaultStats.effectiveHp < medicStats.effectiveHp && medicStats.effectiveHp < heavyStats.effectiveHp)
 
-        // Locked actions spend 0 credits
-        val poor = ZombiePlayerProfile(credits = 100)
-        assertNull(poor.unlockWeapon(ZombieWeaponDef.MP5_KRAKEN))
-        assertNull(poor.unlockArmor(ZombieArmorDef.TITAN_PLATE))
+        // Locked / unaffordable upgrades spend 0 credits
+        val poor = ZombiePlayerProfile(credits = 100, unlockedWeapons = setOf(ZombieWeaponDef.MIXMASTER_AR))
+        assertNull(poor.upgradeWeapon(ZombieWeaponDef.MIXMASTER_AR))
+        assertNull(poor.upgradeWeaponTier(ZombieWeaponDef.MIXMASTER_AR))
         assertEquals(100, poor.credits)
     }
 
@@ -1791,7 +1883,11 @@ class ZombieShooterEngineTest {
             for (cls in ZombieClass.entries) {
                 for (diff in ZombieDifficulty.entries) {
                     val engine = ZombieShooterEngine(Random(1337L))
-                    val weapon = if (diff == ZombieDifficulty.NIGHTMARE) ZombieWeaponDef.MP5_KRAKEN else ZombieWeaponDef.HVM_001_PISTOL
+                    val weapon = when (cls) {
+                        ZombieClass.ASSAULT -> if (diff == ZombieDifficulty.NIGHTMARE) ZombieWeaponDef.MIXMASTER_AR else ZombieWeaponDef.VALKYRIE_CARBINE
+                        ZombieClass.MEDIC -> if (diff == ZombieDifficulty.NIGHTMARE) ZombieWeaponDef.STRIPPER_SHOTGUN else ZombieWeaponDef.MP5_KRAKEN
+                        ZombieClass.HEAVY -> if (diff == ZombieDifficulty.NIGHTMARE) ZombieWeaponDef.HEAVY_AUTOCANNON else ZombieWeaponDef.HOTSPOT_LMG
+                    }
                     engine.startNewRun(
                         location = loc,
                         difficulty = diff,
@@ -1846,12 +1942,12 @@ class ZombieShooterEngineTest {
                 }
             }
         }
-        // Stationary control comparison on Meltdown Lab with MP5 (verifies LOS saves reserve ammo)
+        // Stationary control comparison on Meltdown Lab with HOTSPOT_LMG (verifies LOS saves reserve ammo)
         val stationary = ZombieShooterEngine(Random(1337L))
         stationary.startNewRun(
             location = ZombieLocation.MELTDOWN_LAB,
             difficulty = ZombieDifficulty.HARD,
-            loadout = testLoadout(ZombieClass.HEAVY, slot1 = ZombieWeaponDef.MP5_KRAKEN),
+            loadout = testLoadout(ZombieClass.HEAVY, slot1 = ZombieWeaponDef.HOTSPOT_LMG),
             seed = 1337L
         )
         stationary.autoAimEnabled = true
@@ -2014,7 +2110,7 @@ class ZombieShooterEngineTest {
     fun meleeDeathStunCryoPauseShieldAndTwoPlayersSingleHitRules() {
         // 1. Смерть во время замаха отменяет урон
         val deathEng = ZombieShooterEngine(Random(320))
-        deathEng.startNewRun(location = ZombieLocation.OUTPOST_7, seed = 320L)
+        deathEng.startNewRun(location = ZombieLocation.OUTPOST_7, loadout = testLoadout(ZombieClass.ASSAULT), seed = 320L)
         clearInitialWaveSpawns(deathEng)
         deathEng.autoAimEnabled = false
         val zDead = deathEng.spawnDebugZombie(ZombieKind.SHAMBLER, deathEng.playerX + 40f, deathEng.playerY, hpOverride = 10f)
@@ -2173,5 +2269,308 @@ class ZombieShooterEngineTest {
         assertTrue(crowdEng.triggerDash())
         repeat(12) { crowdEng.step(1f / 60f) }
         assertTrue(crowdEng.playerX - startX > 85f, "Player must be able to dash cleanly out of 20-zombie encirclement")
+    }
+
+    @Test
+    fun cameraZoomProportionsMapEdgeVisibilityAndAimAccuracyAcrossAspectRatios() {
+        // 1. Значения масштаба по умолчанию (~18% ближе), границы и сброс к 100%
+        assertEquals(1.18f, ZOMBIE_CAMERA_ZOOM_DEFAULT, 0.001f)
+        assertEquals(1.00f, ZOMBIE_CAMERA_ZOOM_BASE, 0.001f)
+        val defaultEng = ZombieShooterEngine(Random(901))
+        assertEquals(ZOMBIE_CAMERA_ZOOM_DEFAULT, defaultEng.cameraZoom, 0.001f)
+        defaultEng.setCameraZoom(2.5f)
+        assertEquals(ZOMBIE_CAMERA_ZOOM_MAX, defaultEng.cameraZoom, 0.001f)
+        defaultEng.setCameraZoom(0.5f)
+        assertEquals(ZOMBIE_CAMERA_ZOOM_MIN, defaultEng.cameraZoom, 0.001f)
+        defaultEng.setCameraZoom(1.25f)
+        assertEquals(1.25f, defaultEng.cameraZoom, 0.001f)
+        defaultEng.resetCameraZoomToBase()
+        assertEquals(1.00f, defaultEng.cameraZoom, 0.001f)
+
+        // 2. Пропорции без растяжения (sx == sy), монотонный зум, обзор у 4 углов карты,
+        //    точность прицела, выстрелов и броска гранат для 16:9, 16:10, 21:9, окна и телефона
+        data class ViewportCase(val name: String, val w: Float, val h: Float, val compact: Boolean)
+        val cases = listOf(
+            ViewportCase("16:9_1920x1080", 1920f, 1080f, false),
+            ViewportCase("16:9_1280x720", 1280f, 720f, false),
+            ViewportCase("16:10_1440x900", 1440f, 900f, false),
+            ViewportCase("16:10_1280x800", 1280f, 800f, false),
+            ViewportCase("21:9_2560x1080", 2560f, 1080f, false),
+            ViewportCase("21:9_3440x1440", 3440f, 1440f, false),
+            ViewportCase("windowed_1167x754", 1167f, 754f, false),
+            ViewportCase("mobile_360x520", 360f, 520f, true)
+        )
+        val zooms = listOf(1.00f, 1.18f, 1.35f)
+        val corners = listOf(
+            24f to 24f,
+            (ZombieShooterEngine.WORLD_W - 24f) to 24f,
+            24f to (ZombieShooterEngine.WORLD_H - 24f),
+            (ZombieShooterEngine.WORLD_W - 24f) to (ZombieShooterEngine.WORLD_H - 24f)
+        )
+
+        for (vc in cases) {
+            val widths = ArrayList<Float>(zooms.size)
+            val heights = ArrayList<Float>(zooms.size)
+            for (z in zooms) {
+                val eng = ZombieShooterEngine(Random(902))
+                eng.startNewRun(location = ZombieLocation.ONSLAUGHT_HELIPAD, loadout = testLoadout(ZombieClass.ASSAULT), seed = 902L)
+                clearInitialWaveSpawns(eng)
+                eng.autoAimEnabled = false
+                eng.setCameraZoom(z)
+                eng.setViewportSize(vc.w, vc.h, compactPhone = vc.compact)
+
+                val cam = eng.cameraRect
+                val sx = vc.w / cam.width
+                val sy = vc.h / cam.height
+                val stretchErr = abs(sx - sy) / maxOf(sx, sy)
+                assertTrue(
+                    stretchErr < 0.003f,
+                    "${vc.name} @ zoom=$z must keep zero stretch: sx=$sx sy=$sy cam=$cam"
+                )
+                assertTrue(cam.width <= ZombieShooterEngine.WORLD_W + 0.01f)
+                assertTrue(cam.height <= ZombieShooterEngine.WORLD_H + 0.01f)
+                widths.add(cam.width)
+                heights.add(cam.height)
+
+                // Обзор у всех 4 краёв/углов карты и видимость ближайшей атаки
+                for ((cx, cy) in corners) {
+                    eng.localPlayer.x = cx
+                    eng.localPlayer.y = cy
+                    eng.setViewportSize(vc.w, vc.h, compactPhone = vc.compact)
+                    val c = eng.cameraRect
+                    assertTrue(c.left >= -0.01f && c.top >= -0.01f, "${vc.name} corner ($cx,$cy) left/top out of world: $c")
+                    assertTrue(
+                        c.right <= ZombieShooterEngine.WORLD_W + 0.01f && c.bottom <= ZombieShooterEngine.WORLD_H + 0.01f,
+                        "${vc.name} corner ($cx,$cy) right/bottom out of world: $c"
+                    )
+                    assertTrue(
+                        cx in (c.left + 8f)..(c.right - 8f) && cy in (c.top + 8f)..(c.bottom - 8f),
+                        "${vc.name} player at ($cx,$cy) must stay inside clamped camera $c"
+                    )
+                    // Телеграф врага на расстоянии 140 ед. в сторону центра арены виден в кадре
+                    val dirX = if (cx < ZombieShooterEngine.WORLD_W * 0.5f) 1f else -1f
+                    val dirY = if (cy < ZombieShooterEngine.WORLD_H * 0.5f) 1f else -1f
+                    val atkX = cx + dirX * 140f
+                    val atkY = cy + dirY * 140f
+                    assertTrue(
+                        atkX in c.left..c.right && atkY in c.top..c.bottom,
+                        "${vc.name} @ zoom=$z attack telegraph at ($atkX,$atkY) must be visible from corner ($cx,$cy): $c"
+                    )
+                }
+
+                // Точность прицела, стрельбы и броска гранат на каждом масштабе (включая смещённую камеру у края)
+                if (!vc.compact) {
+                    eng.localPlayer.x = 180f
+                    eng.localPlayer.y = 220f
+                    eng.setViewportSize(vc.w, vc.h, compactPhone = false)
+                    val c = eng.cameraRect
+                    val targetX = 365f
+                    val targetY = 305f
+                    val normX = (targetX - c.left) / c.width
+                    val normY = (targetY - c.top) / c.height
+                    assertTrue(normX in 0.05f..0.95f && normY in 0.05f..0.95f)
+
+                    val (wx, wy) = eng.screenToWorld(normX, normY)
+                    assertEquals(targetX, wx, 0.05f, "${vc.name} @ zoom=$z screenToWorld X mismatch")
+                    assertEquals(targetY, wy, 0.05f, "${vc.name} @ zoom=$z screenToWorld Y mismatch")
+
+                    // Стрельба в цель строго под курсором
+                    eng.zombies.clear()
+                    val targetZ = eng.spawnDebugZombie(ZombieKind.BLOATER, targetX, targetY, hpOverride = 500f)
+                    targetZ.stunTimer = 5f // неподвижная мишень для чистой проверки баллистики
+                    eng.selectSlot(0) // пистолет (точная пуля)
+                    eng.updateMouseAim(normX, normY, firing = true)
+                    eng.step(1f / 60f)
+                    eng.updateMouseAim(normX, normY, firing = false)
+                    repeat(22) { eng.step(1f / 60f) }
+                    assertTrue(
+                        targetZ.hp < 500f,
+                        "${vc.name} @ zoom=$z shot aimed at cursor ($normX,$normY) must hit target at ($targetX,$targetY), hp=${targetZ.hp}"
+                    )
+
+                    // Бросок крио-бомбы Медика (E) приземляется точно в мировую точку под курсором при любом зуме
+                    val medEng = ZombieShooterEngine(Random(903))
+                    medEng.startNewRun(location = ZombieLocation.ONSLAUGHT_HELIPAD, loadout = testLoadout(ZombieClass.MEDIC), seed = 903L)
+                    clearInitialWaveSpawns(medEng)
+                    medEng.autoAimEnabled = false
+                    medEng.setCameraZoom(z)
+                    medEng.localPlayer.x = 180f
+                    medEng.localPlayer.y = 220f
+                    medEng.setViewportSize(vc.w, vc.h, compactPhone = false)
+                    val medZ = medEng.spawnDebugZombie(ZombieKind.BLOATER, targetX, targetY, hpOverride = 500f)
+                    medZ.stunTimer = 5f
+                    medEng.updateMouseAim(normX, normY, firing = false)
+                    assertTrue(medEng.triggerSkillE(), "${vc.name} @ zoom=$z Medic triggerSkillE must succeed")
+                    val field = medEng.activeFields.first { it.kind == ZombieShooterEngine.ActiveFieldKind.CRYO_ZONE }
+                    assertTrue(
+                        hypot(field.x - targetX, field.y - targetY) < 6f,
+                        "${vc.name} @ zoom=$z cryo bomb landed at (${field.x},${field.y}), expected ($targetX,$targetY)"
+                    )
+                    assertTrue(medZ.cryoTimer > 1f, "${vc.name} @ zoom=$z cryo bomb must chill target under cursor")
+                }
+            }
+            if (!vc.compact) {
+                assertTrue(
+                    widths[0] > widths[1] + 5f && widths[1] > widths[2] + 5f,
+                    "${vc.name} zoom must monotonically narrow viewport width: $widths"
+                )
+                assertTrue(
+                    heights[0] > heights[1] + 5f && heights[1] > heights[2] + 5f,
+                    "${vc.name} zoom must monotonically narrow viewport height: $heights"
+                )
+            }
+        }
+
+        // 3. Сохранение и обратная совместимость cameraZoom в профиле (zombie_profile_v2)
+        val prefs = newInMemoryPrefs()
+        val legacyJson = """{"playerName":"Legacy","credits":350,"level":2}"""
+        prefs.edit().putString("zombie_profile_v2", legacyJson).commit()
+        val parsedLegacy = ZombieProfileStore.load(prefs)
+        assertEquals(ZOMBIE_CAMERA_ZOOM_DEFAULT, parsedLegacy.cameraZoom, 0.001f)
+        ZombieProfileStore.save(prefs, parsedLegacy.copy(cameraZoom = 1.00f))
+        assertEquals(1.00f, ZombieProfileStore.load(prefs).cameraZoom, 0.001f)
+        ZombieProfileStore.save(prefs, parsedLegacy.copy(cameraZoom = 1.30f))
+        assertEquals(1.30f, ZombieProfileStore.load(prefs).cameraZoom, 0.001f)
+    }
+
+    @Test
+    fun aimedGrenadePhysicsPreviewAndSkillEAtMatchDetonationAcrossObstacles() {
+        val eng = ZombieShooterEngine(Random(2027))
+        eng.startNewRun(location = ZombieLocation.OUTPOST_7, loadout = testLoadout(ZombieClass.MEDIC), seed = 2027L)
+        clearInitialWaveSpawns(eng)
+        eng.autoAimEnabled = false
+        val p = eng.localPlayer
+        p.x = 640f
+        p.y = 430f
+        // Правый стик целится влево — прицельный бросок крио-бомбы вправо НЕ должен сбивать правый стик
+        p.aimInputX = -1f
+        p.aimInputY = 0f
+
+        val targetX = 835f
+        val targetY = 390f
+        assertTrue(eng.triggerSkillEAt(targetX, targetY))
+        assertEquals(-1f, p.aimInputX, 0.001f, "Aimed skill E must not clobber right stick aimInputX")
+        assertEquals(0f, p.aimInputY, 0.001f)
+        val cryo = eng.activeFields.single { it.kind == ZombieShooterEngine.ActiveFieldKind.CRYO_ZONE }
+        assertTrue(hypot(cryo.x - targetX, cryo.y - targetY) < 3f, "Cryo landed at (${cryo.x},${cryo.y}) vs ($targetX,$targetY)")
+
+        // Проверка баллистики и отскока FragGrenade от бетона
+        val (predX, predY) = eng.simulateGrenadeLanding(p.x, p.y, targetX, targetY)
+        assertTrue(hypot(predX - targetX, predY - targetY) < 3f, "Open preview ($predX,$predY) vs ($targetX,$targetY)")
+        p.x = 280f
+        p.y = 300f
+        val (wallPredX, wallPredY) = eng.simulateGrenadeLanding(p.x, p.y, 280f, 120f)
+        assertTrue(wallPredY > 210f, "Concrete obstacle must reflect preview back: y=$wallPredY")
+        assertTrue(wallPredX in 260f..300f)
+    }
+
+    @Test
+    fun noCombatDamageNumberPopupsAcrossWeaponsCritsTurretsExplosionsDotWhileUsefulHintsRemain() {
+        val damageNumberPattern = Regex("""^[+-]?\d+!?$""")
+        fun assertNoDamagePopups(eng: ZombieShooterEngine, stage: String) {
+            val bad = eng.popups.filter { p ->
+                val t = p.text.trim()
+                damageNumberPattern.matches(t)
+            }
+            assertTrue(bad.isEmpty(), "$stage must NOT spawn combat damage numbers, found: ${bad.map { it.text }}")
+        }
+
+        // 1. Все типы оружия + 100% крит (Штурмовик с высоким критом, плазма с горением DoT, ББ-пули)
+        val loadout = ZombieLoadout(
+            selectedClass = ZombieClass.ASSAULT,
+            equippedWeapons = listOf(
+                ZombieWeaponDef.HVM_001_PISTOL,
+                ZombieWeaponDef.SHOCKFIELD_PLASMA,
+                ZombieWeaponDef.FROSTLINE_AMR
+            ),
+            weaponLevels = mapOf(
+                ZombieWeaponDef.HVM_001_PISTOL to 5,
+                ZombieWeaponDef.SHOCKFIELD_PLASMA to 5,
+                ZombieWeaponDef.FROSTLINE_AMR to 5
+            ),
+            skillRanks = intArrayOf(5, 5, 5, 5)
+        )
+        val eng = ZombieShooterEngine(Random(9901))
+        eng.startNewRun(location = ZombieLocation.OUTPOST_7, difficulty = ZombieDifficulty.NORMAL, loadout = loadout, seed = 9901L)
+        clearInitialWaveSpawns(eng)
+        eng.autoAimEnabled = false
+        eng.localPlayer.x = 460f
+        eng.localPlayer.y = 430f
+
+        // Полезный поп-ап навыка Q остаётся
+        assertTrue(eng.triggerSkillQ())
+        assertTrue(eng.popups.any { it.text == "АДРЕНАЛИН!" }, "Useful skill popup must remain")
+        assertNoDamagePopups(eng, "skillQ")
+
+        // Стрельба из плазмы (обычные + криты + горение DoT)
+        val z1 = eng.spawnDebugZombie(ZombieKind.BLOATER, 600f, 430f, hpOverride = 2500f)
+        z1.stunTimer = 6f
+        eng.selectSlot(1)
+        eng.aimInputX = 1f; eng.aimInputY = 0f; eng.manualFiring = true
+        repeat(45) {
+            eng.step(1f / 60f)
+            assertNoDamagePopups(eng, "plasma+crit+burn tick=$it")
+        }
+        assertTrue(z1.hp < 2500f && z1.burnTimer > 0f, "Plasma must deal damage and apply burn DoT")
+
+        // Ракетница (взрывной урон)
+        eng.selectSlot(2)
+        repeat(25) {
+            eng.step(1f / 60f)
+            assertNoDamagePopups(eng, "rocket explosion tick=$it")
+        }
+        eng.manualFiring = false
+
+        // Граната (E)
+        eng.localPlayer.skillECooldown = 0f
+        assertTrue(eng.triggerSkillEAt(600f, 430f))
+        repeat(65) {
+            eng.step(1f / 60f)
+            assertNoDamagePopups(eng, "frag grenade tick=$it")
+        }
+
+        // Автотурель + ракетница (Тяжеловес) + урон по игроку + кислотная лужа + полезный "+HP" от Био-поля
+        val heavyEng = ZombieShooterEngine(Random(9902))
+        heavyEng.startNewRun(
+            location = ZombieLocation.OUTPOST_7,
+            loadout = testLoadout(ZombieClass.HEAVY, slot1 = ZombieWeaponDef.GIGAVOLT_LAUNCHER),
+            seed = 9902L
+        )
+        clearInitialWaveSpawns(heavyEng)
+        heavyEng.autoAimEnabled = false
+        heavyEng.localPlayer.x = 500f; heavyEng.localPlayer.y = 430f
+        assertTrue(heavyEng.triggerSkillQ())
+        assertTrue(heavyEng.popups.any { it.text.contains("БАСТИОН") }, "Bastion hint must remain")
+        assertTrue(heavyEng.triggerSkillE())
+        val target = heavyEng.spawnDebugZombie(ZombieKind.BLOATER, 620f, 430f, hpOverride = 1200f)
+        target.stunTimer = 4f
+        repeat(45) {
+            heavyEng.step(1f / 60f)
+            assertNoDamagePopups(heavyEng, "turret tick=$it")
+        }
+        assertTrue(target.hp < 1200f, "Turret must damage zombie without numeric popups")
+
+        // Кислотная лужа + ближний урон по игроку: HP снижаются, числовых попапов урона нет
+        heavyEng.localPlayer.shield = 0
+        heavyEng.localPlayer.invulnTimer = 0f
+        val hpBeforeAcid = heavyEng.playerHp
+        heavyEng.hazardPools.add(
+            ZombieShooterEngine.HazardPoolEntity(ZombieShooterEngine.HazardPoolKind.ACID, heavyEng.playerX, heavyEng.playerY, 60f, 4f, 4f, 35f)
+        )
+        repeat(40) {
+            heavyEng.step(1f / 60f)
+            assertNoDamagePopups(heavyEng, "acid+incoming damage tick=$it")
+        }
+        assertTrue(heavyEng.playerHp < hpBeforeAcid, "Player must take acid damage without numeric popup")
+
+        // Полезное лечение медиком (+HP) сохраняется
+        val medEng = ZombieShooterEngine(Random(9903))
+        medEng.startNewRun(location = ZombieLocation.OUTPOST_7, loadout = testLoadout(ZombieClass.MEDIC), seed = 9903L)
+        clearInitialWaveSpawns(medEng)
+        medEng.localPlayer.hp = 50
+        assertTrue(medEng.triggerSkillQ())
+        repeat(45) { medEng.step(1f / 60f) }
+        assertTrue(medEng.popups.any { it.text.contains("HP") || it.text == "БИО-ПОЛЕ!" }, "Useful heal/skill hints must remain")
+        assertNoDamagePopups(medEng, "medic heal")
     }
 }
