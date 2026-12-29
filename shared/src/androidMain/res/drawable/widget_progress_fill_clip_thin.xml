@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Заполнение прогресса виджета 2×2; цвет задаётся через setColorFilter, уровень — через setImageLevel -->
+<clip xmlns:android="http://schemas.android.com/apk/res/android"
+    android:clipOrientation="horizontal"
+    android:gravity="left">
+    <shape android:shape="rectangle">
+        <corners android:radius="2dp" />
+        <solid android:color="#FFFFFFFF" />
+    </shape>
+</clip>

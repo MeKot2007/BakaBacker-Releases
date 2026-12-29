@@ -1,0 +1,71 @@
+name: Arch Linux desktop package
+on:
+  push:
+    branches: [desktop]
+    paths:
+      - '.github/workflows/arch-linux.yml'
+      - 'desktopApp/scripts/make-arch.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build Linux application with ALSA and bundled JVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libasound2-dev xvfb xauth xdotool
+          ./gradlew :desktopApp:createDistributable --no-daemon --no-configuration-cache --max-workers=2 --console=plain
+      - name: Package with makepkg
+        run: bash desktopApp/scripts/make-arch.sh
+      - name: Check packaged application window on Linux
+        run: |
+          sudo apt-get install -y libarchive-tools
+          mkdir "$RUNNER_TEMP/extracted"
+          bsdtar -xf desktopApp/build/arch/*.pkg.tar.zst -C "$RUNNER_TEMP/extracted"
+          export SKIKO_RENDER_API=SOFTWARE
+          xvfb-run -a bash -ec '
+            "$RUNNER_TEMP/extracted/opt/bakabacker/bin/BakaBacker" &
+            app=$!
+            trap "kill $app 2>/dev/null || true" EXIT
+            timeout 75 xdotool search --onlyvisible --sync --pid "$app" --name ".+"
+            sleep 5
+            kill -0 "$app"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-x86_64
+          path: desktopApp/build/arch/*.pkg.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+  attach-3-0:
+    if: github.event_name == 'push' && github.repository == 'MeKot2007/BakaBacker-Releases' && github.event.before == '08a953596ab81b068351af95813f200ca51bce27'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-x86_64
+      - name: Attach the verified Arch package to the existing release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pkg=bakabacker-3.0.0-1-x86_64.pkg.tar.zst
+          test "$(gh api repos/$GITHUB_REPOSITORY/releases/tags/3.0 --jq .id)" = 500078306
+          gh release upload 3.0 "$pkg" --repo "$GITHUB_REPOSITORY"
+          sha256sum "$pkg"
