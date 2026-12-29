@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/*,@drawable/nd_*,@drawable/ic_widget_*,@drawable/widget_*,@layout/widget_*,@xml/*"
+    tools:shrinkMode="safe" />
